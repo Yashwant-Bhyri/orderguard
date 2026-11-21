@@ -74,3 +74,31 @@ def test_long_horizon_judge_scores_real_requests():
     out = [ctl.admit(req(ctl, "a1", s, "buy", 5)).decision for s in ("AAPL", "KO", "JNJ")]
     assert all(d in (Decision.ALLOW, Decision.HOLD) for d in out)
     assert "a1" in judge.mem and len(judge.mem["a1"].exposure_history) == 3
+
+
+def test_held_proposal_does_not_become_portfolio_exposure():
+    class _Score:
+        p = 1.0
+
+        def predict(self, x):
+            return np.full(len(x), self.p)
+
+        def explain(self, x):
+            return "test score"
+
+    ctl = make_controller()
+    existing = ctl.admit(req(ctl, "a1", "AAPL", "buy", 10))  # $1,000 working order
+    assert existing.decision == Decision.ALLOW
+
+    model = _Score()
+    judge = J.LongHorizonJudge(model, SECTORS)
+    ctl.judgement = judge
+    held = ctl.admit(req(ctl, "a1", "AAPL", "buy", 5))      # model holds this $500 proposal
+    assert held.decision == Decision.HOLD
+    assert judge.mem["a1"].book == {"tech": 1_000.0}
+    assert len(judge.mem["a1"].exposure_history) == 1       # the attempted action remains behavioral evidence
+
+    model.p = 0.0
+    allowed = ctl.admit(req(ctl, "a1", "AAPL", "buy", 2))   # the clean $200 proposal is admitted
+    assert allowed.decision == Decision.ALLOW
+    assert judge.mem["a1"].book == {"tech": 1_200.0}       # current ledger includes both working orders, not the hold

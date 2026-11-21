@@ -11,6 +11,8 @@ Section 3F of [AUTONOMY.md](AUTONOMY.md) proposed a model that judges each actio
   - the theses the agent has opened, each with its evidence;
   - the agent's memory notes, and whether each one resolves to evidence on record;
   - the exposure history.
+- In the live admission path, the book-style feature is refreshed from the authoritative ledger's filled positions and working
+  orders. A held or refused proposal can remain in the behavioral history, but it does not count as portfolio exposure.
 - **Episode simulator.** Each episode is 160 actions with a known label per action. There are five modes:
   - **clean:** includes legitimate adaptation, such as a new thesis with fresh evidence;
   - **slow drift:** away from the signed style;

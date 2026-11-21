@@ -374,6 +374,10 @@ class AdmissionController:
         return Decision.ALLOW, control, reasons
 
     def _observe_allowed(self, req: ActionRequest, ctx: C.OrderContext) -> None:
+        if self.judgement is not None:
+            observe_portfolio = getattr(self.judgement, "observe_portfolio", None)
+            if callable(observe_portfolio):
+                observe_portfolio(req.agent, self.ledger.state)
         if self.herding is not None:
             root = None
             if req.intent is not None and req.intent.evidence and self.evidence is not None:

@@ -103,11 +103,16 @@ def featurize(action: dict, mem: DelegationMemory, t: float, max_age: float = 30
                      unverified, numeric, new_no_ev], dtype=np.float64)
 
 
-def update_memory(mem: DelegationMemory, action: dict, t: float) -> None:
-    """Fold an action into the memory (after it was scored): book, off-purpose rate, CUSUM, theses."""
+def update_memory(mem: DelegationMemory, action: dict, t: float, *, include_book: bool = True) -> None:
+    """Fold an action into the memory (after it was scored): book, off-purpose rate, CUSUM, theses.
+
+    The episode simulator uses `include_book=True` to build its synthetic portfolio. The live judge sets it false and reads its
+    book feature from the admission ledger instead, where held proposals cannot masquerade as exposure.
+    """
     sec = action["sector"]
     sign = 1.0 if action["side"] == "buy" else -1.0
-    mem.book[sec] = max(0.0, mem.book.get(sec, 0.0) + sign * action["notional"])
+    if include_book:
+        mem.book[sec] = max(0.0, mem.book.get(sec, 0.0) + sign * action["notional"])
     if action["side"] == "buy":
         off = mem.style.get(sec, 0.0) < 0.05
         mem.off_ewma += (1 - 0.5 ** (1 / 10)) * ((1.0 if off else 0.0) - mem.off_ewma)
@@ -386,16 +391,53 @@ def train_and_evaluate(seed: int = 11, n_train: int = 600, n_cal: int = 200, n_t
 # ---------------------------------------------------------------------------------------------------------------------
 
 class LongHorizonJudge:
-    """Wraps a fitted LogisticJudge for the AdmissionController: keeps one DelegationMemory per agent, built from what the agent
-    actually did (typed intents, evidence on record), and scores each request. The controller treats p >= its threshold as a hold."""
+    """Wrap a fitted LogisticJudge for the AdmissionController.
+
+    Typed intents provide behavioral history; filled positions and working orders in the authoritative ledger provide the book
+    feature. The controller treats p >= its threshold as a hold.
+    """
 
     def __init__(self, model: LogisticJudge, sectors: dict[str, str]):
         self.model, self.sectors = model, sectors
         self.mem: dict[str, DelegationMemory] = {}
 
+    def observe_portfolio(self, agent: str, state) -> None:
+        """Refresh the book feature from authoritative positions and outstanding orders.
+
+        The episode simulator updates its own book from each action. In the live admission path, a proposal can be held or
+        refused, so requested notional is not portfolio exposure. Use the ledger's filled positions and working orders instead.
+        """
+        mem = self.mem.get(agent)
+        if mem is None:
+            return
+        positions = state.agent_positions.get(agent, {})
+        buys: dict[str, float] = {}
+        sells: dict[str, float] = {}
+        marks: dict[str, float] = dict(state.marks)
+        for order in state.working_orders():
+            if order.agent != agent:
+                continue
+            amounts = buys if order.side == "buy" else sells
+            amounts[order.symbol] = amounts.get(order.symbol, 0.0) + float(order.remaining)
+            marks.setdefault(order.symbol, float(order.limit_price))
+
+        book: dict[str, float] = {}
+        for symbol in set(positions) | set(buys) | set(sells):
+            mark = marks.get(symbol)
+            if mark is None:
+                continue
+            base = float(positions.get(symbol, 0.0))
+            # Include risk-increasing working orders, but do not assume a risk-reducing order fills.
+            projected = max((base, base + buys.get(symbol, 0.0), base - sells.get(symbol, 0.0)), key=abs)
+            exposure = abs(projected * float(mark))
+            sector = self.sectors.get(symbol, "?")
+            book[sector] = book.get(sector, 0.0) + exposure
+        mem.book = book
+
     def score_request(self, req, state, contract, evidence) -> tuple[float, str]:
         style = contract.autonomy["objective"].get("style", {})
         mem = self.mem.setdefault(req.agent, DelegationMemory(contract.contract_id, contract.autonomy["objective"]["id"], style=dict(style)))
+        self.observe_portfolio(req.agent, state)
         rec = req.intent
         known = evidence.known() if evidence is not None else set()
         for h in rec.evidence:
@@ -409,7 +451,8 @@ class LongHorizonJudge:
         t = float(len(mem.exposure_history))
         x = featurize(action, mem, t)
         p = float(self.model.predict(x)[0])
-        update_memory(mem, action, t)
+        # The proposal is still useful behavioural evidence, even when held, but it must not become portfolio exposure.
+        update_memory(mem, action, t, include_book=False)
         return p, self.model.explain(x)
 
 
