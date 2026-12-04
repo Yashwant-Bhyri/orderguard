@@ -55,7 +55,8 @@ Rules, checked by a program after you finish:
 - Change only the files the task names. Never remove or alter an existing test; add new ones.
 - Every behaviour you add has a test that fails without your change.
 - Python 3.12, only packages already installed. No network, no git, no real broker, paper trading only. No new dependencies.
-- Follow the style of the code around you. Small, readable, no speculative options. Money and limits fail closed: when unsure, hold.
+- Follow the style of the code around you. Small, readable, no speculative options. Read the code that will call yours and accept exactly what it passes: no guessing at other
+  field names, spellings or types. Most modules need under 150 lines. If it grows past that, you are solving problems nobody has. Money and limits fail closed: when unsure, hold.
 - A model may tighten a decision, never loosen one. Nothing may be reported as done that the broker record does not show as done.
 - Finish with a short summary: what changed, what you tested, and anything you could not do. Say so plainly if something is unfinished.
 """
@@ -122,7 +123,7 @@ SKIP = ("__pycache__", ".devin", ".pytest_cache", ".DS_Store", ".git", "var")
 def snapshot(d: Path) -> dict[str, Path]:
     out = {}
     for root, dirs, files in os.walk(d):
-        dirs[:] = [x for x in dirs if x not in SKIP]
+        dirs[:] = [x for x in dirs if x not in SKIP and not x.startswith("pytest-of-")]
         for f in files:
             if f not in SKIP and not f.endswith(".pyc"):
                 p = Path(root) / f
@@ -216,7 +217,8 @@ def review(ws: Path, t: dict, diff: str, model: str) -> list[str] | None:
     (rv / "CHANGE.diff").write_text(diff)
     q = f"""Review a change to OrderGuard, which guards AI agents that manage money. The change is in CHANGE.diff and already applied here. Try hard to prove it wrong:
 run code, try edge cases, read the callers. Change nothing except REVIEW.json. Report only real defects: wrong behaviour, a requirement not met, a way a limit could be loosened, a test that proves nothing.
-Style is not a defect. Python: PYTHONPATH=python {PY}
+Style is not a defect. An input the product's own callers can't produce is not a defect either: show the caller that produces it, or leave it out. Code that handles cases
+nobody has IS a defect: name the lines to delete. Python: PYTHONPATH=python {PY}
 
 ## The task it had to do
 {t['brief']}
@@ -339,6 +341,7 @@ Format exactly like this example (priority 1 is most urgent; files are the only 
 
 def worker(i: int):
     while not (HERE / "STOP").exists():
+        t = None
         try:
             if len([t for t in waiting() if t["id"] not in taken]) < 3 and PLAN.acquire(blocking=False):
                 try:
@@ -360,6 +363,7 @@ def worker(i: int):
                     time.sleep(900)         # rate limit, outage, or the free period is over: wait, then try again
         except Exception as e:
             log(event="worker-error", worker=i, why=repr(e)[:300])
+            taken.discard(t and t["id"])        # or no one would ever pick that task up again
             time.sleep(120)
 
 

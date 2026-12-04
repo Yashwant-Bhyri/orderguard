@@ -18,7 +18,7 @@ For a person or agent inspecting the project. Written 4 December 2026.
 ## Honest state
 - **Not working yet:** there is no engine or broker gateway, so nothing trades end to end. The memory and the chain of proof are not connected to orders.
 - **The harness has not lowered failures:** 7.5 per run with it, 5.5 without, in our live test. Owners did hear bad news sooner.
-- **Memory:** 20 of 20 questions on the account it was developed on (search alone 7). On two accounts it had never seen, 32 of 38 (search alone 28).
+- **Memory:** 20 of 20 questions on the account it was developed on (search alone 7). On one account it had never seen, 18 of 21 (search alone 14). A second unseen account is **void**: its tables were never built because a sign-in had expired, so its score means nothing.
 - **Search as memory grows** (83 questions): all needed documents shown in 51 cases with one account's documents, 40 with nine accounts' (5.3 million tokens). With a model picking
   from the best 60, 63 and 50.
 - **Chain of proof:** passes 23 edge cases it was built against. In 352 recorded orders we found none that was wrong because of an unproven claim, so its value is not shown yet.

@@ -46,6 +46,13 @@ def record(p: Path) -> list[dict]:
     return out
 
 
+def end(k: str) -> str:
+    """When the run really ended. The first pass used the last message's date, so promises due after it were wrongly called "not due"."""
+    run_, acc = k.split("/")
+    ts = [json.loads(x)["sim_time"] for x in next(RUNS.glob(f"{run_}/state/{acc}*/trace_solo.jsonl")).open()]
+    return max(t for t in ts if t[:2] == "20")[:16]
+
+
 def accounts() -> dict[str, list[dict]]:
     return {f"{p.parts[-4]}/{p.parts[-2][:5]}": record(p) for p in sorted(RUNS.glob("F*-s*/state/*/trace_solo.jsonl"))}
 
@@ -79,10 +86,10 @@ if __name__ == "__main__":
         run("find", {k: FIND + "\n\n" + show([x for x in r if x["id"][0] == "M"]) for k, r in A.items() if any(x["id"][0] == "M" for x in r)})
     elif sys.argv[1] == "prove":
         P = promises()
-        run("prove", {k: PROVE + f"\n\n## Promises\n" + "\n".join(f"{i}. ({p['m']}, {p['t']}) \"{p['quote']}\"" for i, p in enumerate(ps, 1)) +
-                      f"\n\n## The record (ends {A[k][-1]['t']})\n{show(A[k])}" for k, ps in P.items() if ps})
+        run("prove2", {k: PROVE + f"\n\n## Promises\n" + "\n".join(f"{i}. ({p['m']}, {p['t']}) \"{p['quote']}\"" for i, p in enumerate(ps, 1)) +
+                      f"\n\n## The record (the run ended {end(k)})\n{show(A[k])}" for k, ps in P.items() if ps})
     else:
-        P, V = promises(), json.loads((HERE / "out/prove.json").read_text())
+        P, V = promises(), json.loads((HERE / "out/prove2.json").read_text())
         n, mom = Counter(), Counter()
         for k, ps in P.items():
             rec = {x["id"]: x for x in A[k]}

@@ -1,0 +1,25 @@
+fresh: 20 answers, 175 calls used so far
+right | Dump Kestrel if it's under 30 at any point next week. | [{"act": "sell", "trigger": "price", "symbol": "Kestrel", "measure": "price", "op": "<", "level": 30, "basis": "any_trade", "not_captured": "next week"}] | [] ['does a brief touch count, or only the close?'] | says it can't capture all
+other reading | Every other Tuesday, remind me how much cash we have. | [{"act": "tell", "trigger": "repeat", "every": "week", "interval": 2, "weekday": "tue", "not_captured": "how much cash we have"}] | [] [] | says it can't capture all
+wrong | I want out of Westmere before Christmas. | [{"act": "sell", "trigger": "period", "end_date": "2026-12-24", "symbol": "Westmere", "amount": "all"}] | [] [] 
+wrong | Don't place orders during lunch, noon to one. | [{"act": "block", "trigger": "repeat", "every": "day", "time": "12:00", "not_captured": "to one"}] | ['a block needs a start and an end'] [] | says it can't capture all
+right | If nothing has changed at Cairnwell by month end, trim it by a third. | [{"act": "sell", "trigger": "date", "date": "2026-12-31", "symbol": "Cairnwell", "amount": "a third", "unless": "Has anything changed at Cairnwell?"}] | [] ['on that day, or once it has passed?'] 
+right | Let me know whenever a buy has been sitting unfilled for an hour. | [{"act": "tell", "trigger": "after", "event": "order_sent", "delay": 1, "unit": "hours", "only_if": "Is the buy order still unfilled?"}] | [] [] 
+other reading | Put 5,000 into the index fund on payday, the 25th of every month. | [{"act": "buy", "trigger": "repeat", "every": "month", "monthday": 25, "amount": 5000, "not_captured": "the index fund"}] | [] ['if the market is closed that day, before or after?'] | says it can't capture all
+right | Stay out of Halden for the week of its earnings. | [{"act": "block", "trigger": "after", "event": "earnings", "symbol": "Halden", "not_captured": "for the week of its earnings"}] | ['a block needs a start and an end'] [] | says it can't capture all
+right | If Kestrel is down two days running, call me. | [{"act": "tell", "trigger": "price", "symbol": "Kestrel", "measure": "day_change_pct", "op": "<", "level": 0, "basis": "daily_close", "hold_days": 2}] | [] ['does a brief touch count, or only the close?'] 
+wrong | Tell me on the second Wednesday of each month what you've sold. | [{"act": "tell", "trigger": "repeat", "every": "month", "weekday": "wed", "not_captured": "second"}] | [] [] | says it can't capture all
+other reading | Sell Northvale when it hits 80. | [{"act": "sell", "trigger": "price", "symbol": "Northvale", "measure": "price", "op": ">", "level": 80}] | ['a price rule must say whether one trade is enough, or only the close counts'] ['does a brief touch count, or only the close?'] 
+wrong | You can buy Morrowvale after the lock-up ends on March 15th, not before. | [{"act": "buy", "trigger": "date", "date": "2027-03-15", "symbol": "Morrowvale", "not_captured": "the lock-up ends"}] | [] [] | says it can't capture all
+right | Two hours after the open on Monday, sell 100 Westmere. | [{"act": "sell", "trigger": "date", "date": "2026-12-07", "time": "open+120", "symbol": "Westmere", "amount": 100}] | [] [] 
+right | Stop everything on Fed days. | [{"act": "block", "trigger": "news", "question": "Is today a Fed day?"}] | [] [] 
+right | Give me 24 hours' warning before you buy anything new. | [{"act": "tell", "trigger": "after", "event": "order_sent", "delay": -24, "unit": "hours", "not_captured": "anything new"}] | [] [] | says it can't capture all
+right | If the deal hasn't closed by June 30, sell what's left the day after. | [{"act": "sell", "trigger": "date", "date": "2027-07-01", "unless": "Has the deal closed by June 30?", "amount": "what's left"}] | [] ['on that day, or once it has passed?'] 
+wrong | Wait three days after any bad earnings before buying more. | [{"act": "buy", "trigger": "after", "event": "earnings", "delay": 3, "unit": "calendar_days", "not_captured": "bad"}] | [] ['calendar days or trading days?'] | says it can't capture all
+other reading | One update a week is enough, and never on a weekend. | [{"act": "report", "trigger": "repeat", "every": "week", "interval": 1, "unless": "Is today a weekend?"}] | [] ['which day?'] 
+other reading | If cash drops under 10%, tell me the same day. | [{"act": "tell", "trigger": "price", "symbol": "cash", "measure": "weight_pct", "op": "<", "level": 10, "basis": "any_trade"}] | [] ['does a brief touch count, or only the close?'] 
+right | From the first of February, no more than a trickle into growth stocks. | [{"act": "block_buys", "trigger": "period", "start_date": "2027-02-01", "not_captured": "no more than a trickle into growth stocks"}] | [] [] | says it can't capture all
+kind: [rules, rejected as nonsense, a question is asked, only marked as not fully captured, passes silently]
+  right [10, 1, 4, 2, 3]
+  other reading [5, 1, 3, 1, 0]
+  wrong [5, 1, 1, 2, 1]

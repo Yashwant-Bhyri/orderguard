@@ -25,7 +25,11 @@ FAMILIES = ("swe-2-1", "swe-2-flash")
 
 
 def free_models() -> set[str]:
-    r = subprocess.run([BIN, "models", "list", "--format", "json"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    for wait in (5, 20, 60, 0):             # the list sometimes comes back empty; asking again a little later works
+        r = subprocess.run([BIN, "models", "list", "--format", "json"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        if r.stdout.strip().startswith(("[", "{")) or not wait:
+            break
+        time.sleep(wait)
     d = json.loads(r.stdout)
     fams = d if isinstance(d, list) else d.get("models") or next(v for v in d.values() if isinstance(v, list))
     return {v["model_uid"] for f in fams if f["family_uid"] in FAMILIES for v in f["variants"] if v.get("cost_tier") == "Free"}

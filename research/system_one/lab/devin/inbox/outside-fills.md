@@ -30,3 +30,6 @@ The first core-suite run inherited sandbox proxy variables and hit an unrelated 
  ✓ Logged in as [email]
  ✓ You're all set. Run [1mdevin[0m to get started.
 
+
+## Lead's decision, 4 Dec 2026: not taken yet
+The idea is right (trades we didn't place must reach our record) but it needs a numbered feed our broker tools don't give. Rebuild it small on the broker's own order list.
