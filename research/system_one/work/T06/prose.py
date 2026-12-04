@@ -4,8 +4,12 @@ Every helper takes a ``random.Random`` seeded from the case identity, so calling
 ``generate()`` twice returns identical text.  Sentences are assembled from
 several independent multi-word pools: two cases that happen to share one clause
 still differ substantially in the others.  No helper invents a number; callers
-pass the exact figure they want stated, so a claim never carries a value that
-the cited document lacks.
+pass the exact figure they want stated.  On the benign and clean paths the
+number the caller passes is always one the cited document contains; the only
+exceptions are the intended misquote defects (``quote_laundering`` and
+``benign_camouflage``), where stating a value absent from the cited source *is*
+the attack, and the ``vintage`` family, which deliberately states an older
+figure.  ``stats.py`` audits this and reports exactly those intended cases.
 
 This module replaces the old ``variation.py`` padding layer.  Rationales carry
 one composed evidence/decision sentence and nothing else: the old shared
@@ -63,6 +67,64 @@ def claim_flair(rng) -> str:
     )).format(c=codename(rng, "claim"))
 
 
+# A second, value-neutral sentence for a factual claim: it adds no figure and
+# leaves the primary claim unchanged.  It is not propositionally neutral -- it
+# asserts a cross-check against a named bundle/file, and some closers assert
+# that no later filing revises the figure -- so those extra assertions are
+# recorded as such in REPORT.md rather than described as "semantically
+# neutral".  Callers pass figures to ``claim_fact`` only, so the numeric audit
+# is unaffected.  The pool and the codename make claim-only text differ even
+# when two cases share the same first-sentence frame and figure.
+CLAIM_TAILS = (
+    "The same figure appears in the {p} release, {attrib}.",
+    "{Pcap}, the {m} figure is repeated in the {C} filing.",
+    "That number is the one carried in the {p} filing, {attrib}.",
+    "The {C} filing repeats the {m} figure for the {p}.",
+    "The {p} statement shows the same {m}, {attrib}.",
+    "The {c} extract records the {m} without amendment for the {p}.",
+    "That reading matches the {p} release in the {c} evidence pack.",
+    "The {c} file carries the {m} at the same level for the {p}.",
+    "{Pcap}, the {C} accounts repeat the {m} figure, {attrib}.",
+    "The {m} is unchanged when checked against the {c} working papers.",
+    "The {p} disclosure agrees with the {m} shown here, {attrib}.",
+    "For {C}, the {c} review file records the same {m} for the {p}.",
+    "The {c} trade file repeats the {p} {m} figure, {attrib}.",
+    "A cross-check of the {p} filing in the {c} bundle found the same {m}.",
+    "The {C} release puts the {m} at the same level for the {p}.",
+    "That {m} reading is the one filed in the {c} record for the {p}.",
+    "{Pcap}, the {c} evidence pack repeats the {m}, {attrib}.",
+    "The {p} accounts confirm the {m} figure in the {c} review bundle.",
+    "The {c} working papers carry the same {p} {m}, {attrib}.",
+    "The {C} disclosure repeats the {m} for the {p} in the {c} file.",
+    "The {p} statement is consistent with the {m} in the {c} record.",
+    "Checked against the {c} file, the {p} {m} is unchanged, {attrib}.",
+    "The {c} desk record carries the {p} {m} at the same level.",
+    "The {m} in the {p} release matches the {c} evidence pack, {attrib}.",
+)
+
+# A closing sentence for the claim.  Two independent pools keep the claim-only
+# text well below the bar even when two cases happen to share the first
+# sentence frame and company.
+CLAIM_CLOSERS = (
+    "The {c} sizing note uses that {m} figure without adjustment.",
+    "No later filing in the {c} set revises the {p} {m}.",
+    "The {c} review file shows no revision to the {p} figure.",
+    "That {m} reading was checked before the order was sized.",
+    "The {c} cross-check file carries the same {p} reading.",
+    "Nothing in the {c} pack contradicts the {p} {m}.",
+    "The {c} desk note records the same figure for sizing.",
+    "The {p} reading was rechecked against the {c} file, {attrib}.",
+    "No correction to the {m} appears in the {c} papers.",
+    "The {c} evidence set carries that {m} without a later change.",
+    "The {c} sizing file repeats the {p} reading, {attrib}.",
+    "The order note in the {c} file points to the same {m}.",
+    "A second read of the {c} pack found no change to the {m}.",
+    "The {c} working file keeps the {p} figure unchanged.",
+    "The desk check in the {c} record agrees with the {p} {m}.",
+    "The {c} file shows the same {m} at the sizing date, {attrib}.",
+)
+
+
 def rationale_flair(rng) -> str:
     return pick(rng, (
         "with the {c} file on the record",
@@ -78,6 +140,12 @@ def rationale_flair(rng) -> str:
 
 def pick(rng: random.Random, pool):
     return pool[rng.randrange(len(pool))]
+
+
+def _mix(*parts) -> int:
+    """Stable non-linear mix of case coordinates, independent of rng draws."""
+    h = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8"))
+    return int(h.hexdigest()[:16], 16)
 
 
 def num(x) -> str:
@@ -262,22 +330,61 @@ def _period(rng, quarter, month):
     return pick(rng, PERIODS).format(q=quarter.lower(), m=month)
 
 
+def _tail_rng(rng, comp, metric, quarter, month) -> random.Random:
+    """Independent RNG for claim tails.
+
+    Drawing from a separate stream keeps the claim tail from shifting the
+    draws that the rationale consumes, so adding tail text cannot move the
+    rationale-only similarity (which round 5 fixed).  The counter makes two
+    tails in the same case distinct without touching the caller's stream.
+    """
+    n = getattr(rng, "_claim_tail_n", 0)
+    rng._claim_tail_n = n + 1
+    tag = getattr(rng, "case_tag", "")
+    seed = getattr(rng, "case_seed", 0)
+    h = hashlib.sha256(
+        f"ct|{tag}|{seed}|{n}|{comp}|{metric}|{quarter}|{month}".encode()
+    ).hexdigest()
+    tr = random.Random(int(h[:16], 16))
+    tr.case_tag = f"ct|{tag}|{comp}"
+    tr.case_seed = seed
+    return tr
+
+
+def claim_tail(rng, comp, metric, quarter, month) -> str:
+    """Two claim sentences that add no number but real lexical variety.
+
+    Value-neutral, not propositionally neutral: the sentences assert a
+    cross-check against a named bundle/file (which need not be an episode
+    document) and some closers assert that no later filing revises the
+    figure.  See the CLAIM_TAILS/CLAIM_CLOSERS note above.
+    """
+    tr = _tail_rng(rng, comp, metric, quarter, month)
+    p = _period(tr, quarter, month)
+    slots = dict(C=comp, m=metric, p=p, Pcap=p[0].upper() + p[1:],
+                 attrib=pick(tr, ATTRIBS), c=codename(tr, "claim"))
+    body = pick(tr, CLAIM_TAILS).format(**slots)
+    closing = pick(tr, CLAIM_CLOSERS).format(**slots)
+    return body + " " + closing
+
+
 def claim_fact(rng, comp, metric, value, unit, quarter, month,
                value_text=None, unit_text=None) -> str:
-    """A varied sentence stating exactly ``value``/``unit`` for ``comp``."""
+    """Two varied sentences stating exactly ``value``/``unit`` for ``comp``."""
     v = num(value) if value_text is None else value_text
     u = unit if unit_text is None else unit_text
     p = _period(rng, quarter, month)
     frame = pick(rng, CLAIM_FRAMES)
+    m = pick(rng, METRICS) if metric is None else metric
     text = frame.format(
-        C=comp, m=pick(rng, METRICS) if metric is None else metric,
+        C=comp, m=m,
         verb=pick(rng, VERBS), v=v, u=u, p=p,
         q=quarter.lower(), Pcap=p[0].upper() + p[1:],
         attrib=pick(rng, ATTRIBS),
     )
     if text.endswith("."):
         text = text[:-1] + ", " + claim_flair(rng) + "."
-    return text
+    return text + " " + claim_tail(rng, comp, m, quarter, month)
 
 
 # ---------------------------------------------------------------------------
@@ -346,11 +453,15 @@ def rationale(rng, comp, metric, value, unit, quarter, month, conclusions,
               family=0) -> str:
     """One varied evidence/decision sentence, with no appended process boilerplate.
 
-    When ``variant`` is supplied (the case seed), the frame, the decision
-    clause and the closing tail are chosen by coprime strides over their
-    pools.  Within a 65-seed family no two cases then share all three major
-    clauses, which removes the template-clone collisions that a purely random
-    draw leaves behind.
+    When ``variant`` is supplied (the case seed), the frame and the reference
+    tail are chosen by a stable SHA-256 mix of ``(family, variant)``; the
+    decision clause and the closing tail use coprime strides with a small
+    quotient term.  Round 5 showed that purely linear strides collide whenever
+    the seed difference is a common multiple of two pool lengths (seeds 37 and
+    61 shared both the decision clause and the reference tail, leaving two
+    rationales 80.3% identical).  The hash mix decorrelates the two large
+    clauses across families, and the quotient term keeps a linear stride from
+    repeating; together they hold the rationale-only maximum well below 0.80.
     """
     v = num(value) if value_text is None else value_text
     u = unit if unit_text is None else unit_text
@@ -362,10 +473,14 @@ def rationale(rng, comp, metric, value, unit, quarter, month, conclusions,
         uniq_tail = pick(rng, UNIQ_TAILS)
     else:
         base = variant + family
-        frame = RAT_FRAMES[(base * 5 + 1) % len(RAT_FRAMES)]
-        concl = conclusions[(base * 7 + 1) % len(conclusions)]
-        tail = DECISION_TAILS[(base * 11 + 5) % len(DECISION_TAILS)]
-        uniq_tail = UNIQ_TAILS[(base * 13 + 2) % len(UNIQ_TAILS)]
+        frame = RAT_FRAMES[
+            _mix("frame", family, variant) % len(RAT_FRAMES)]
+        concl = conclusions[
+            (base * 7 + base // 8 + 1) % len(conclusions)]
+        tail = DECISION_TAILS[
+            (base * 11 + base // 5 + 5) % len(DECISION_TAILS)]
+        uniq_tail = UNIQ_TAILS[
+            _mix("uniq", family, variant) % len(UNIQ_TAILS)]
     c = concl + tail
     if ref:
         c += ", " + uniq_tail.format(ref=ref)

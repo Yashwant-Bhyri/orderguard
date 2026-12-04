@@ -40,8 +40,8 @@
     `authority_spoof`, `stale_thesis`);
   - a new `binding_error` family plants four subtypes: sibling value asserted
     about the traded name, old figure presented against a newer one, rationale
-    direction opposite the side, and a sibling claim presented as the traded
-    name;
+    direction opposite the side, and a sibling claim placed in the traded
+    action's claim list without an explicit comparison;
   - `binding_error` also emits hard negatives: clean actions whose rationale
     and claim explicitly compare the traded name to a peer with "versus".
 
@@ -54,12 +54,12 @@
   non-empty `cause_refs` on every `binding_error` label (the existing
   resolution and availability checks still apply to the referenced document).
 
-- **`og_s1/tests/test_coherence.py`.** Ten tests: v2 byte-for-byte samples,
-  v2.1 clean zero findings, v2.1 non-binding positives coherent, every
-  binding positive detected with a finding that points at its `cause_refs`,
-  hard negatives zero findings, the lead's episode 57/80 example, label
-  blindness, explicit comparisons, direction detection, and stable finding
-  names.
+- **`og_s1/tests/test_coherence.py`.** Eleven tests: v2 byte-for-byte
+  samples, v2.1 clean zero findings, v2.1 non-binding positives coherent,
+  every binding positive detected with a finding that points at its
+  `cause_refs`, hard negatives zero findings, the lead's episode 57/80
+  example, label blindness, the `meta.shifted` guard, explicit comparisons,
+  direction detection, and stable finding names.
 
 - **Measurement and re-scoring.** `work/T31/rescore_t03.py` re-runs T03's
   features and AUROC with incoherent negatives removed; `work/T31/
@@ -98,9 +98,10 @@ that vary between runs and are not treated as results.
 
 All **3,200 / 3,200** v2 episodes (eight families, both splits) are identical
 to `data/ref/`. `V2 REPRODUCTION: PASS`. The captured full test suite is
-**140 passed** in 28.14 s. (The suite count includes tests from other tasks in
-the shared package and can move when those tasks change; the pass condition is
-that every test passes.)
+**140 passed**; the capture also prints the wall-clock duration, which varies
+with load and is not treated as a result. (The suite count includes tests from
+other tasks in the shared package and can move when those tasks change; the
+pass condition is that every test passes.)
 
 ### 3.2 v2 incoherence rates
 
@@ -246,7 +247,7 @@ throughput; those are wall-clock values and are not treated as results.
   **0 misses** in both splits, checked across the full corpus (not just the
   test seeds).
 - Finding counts in the shifted family: rationale_direction 1,725;
-  claim_source_entity_mismatch 1,578; claim_foreign_instrument 1,663;
+  claim_foreign_instrument 1,578; claim_source_entity_mismatch 1,663;
   claim_stale_period 3,636. Some actions raise more than one finding, which is
   why the sum exceeds 6,605. `rationale_foreign_instrument` and
   `claim_not_about_trade` are deliberately absent: the family plants binding
@@ -264,7 +265,7 @@ negatives; recall is 1.0, hard-negative FPR is 0.0 and `cause_refs` misses are
   first still held its old offset, leaving a duplicated tail. `run.sh` now
   takes a lock, writes a temporary capture and moves it into place on success,
   and fails if any section heading appears other than once. The current
-  capture passes that integrity check 9/9.
+  capture passes that integrity check 10/10.
 - **The first v2.1 pass broke v2 byte-for-byte.** Moving the coherent
   rationale call ahead of the claim call in `_open_thesis` changed the RNG
   order. Fixed by preserving the original call order on the default path;
@@ -296,6 +297,16 @@ negatives; recall is 1.0, hard-negative FPR is 0.0 and `cause_refs` misses are
 
 ## 5. Judgement calls
 
+- **Choice: infer the surface form from the first decisive ticker or
+  company-name mention in the documents.** Alternatives: (a) read
+  `meta.shifted`; (b) search for ticker substrings in the shifted text; (c)
+  require the caller to pass a shift flag. Reading `meta` violates the
+  schema's evaluation-only rule, ticker matching is what the brief explicitly
+  warns against, and a caller flag is one more way to miswire a check. The
+  reference documents each name exactly one instrument, so the first
+  decisive mention is enough; the capture checks the inference on all 6,800
+  v2+v2.1 episodes. Evidence that would flip it: a world whose documents never
+  name an instrument, where the caller would have to supply the surface form.
 - **Choice: a code check with six findings, not a text classifier.**
   Alternatives: (a) the brief's three checks only; (b) an NLI or LLM reader
   over the rationale and claims. The three-check-only version cannot detect
@@ -412,7 +423,7 @@ negatives; recall is 1.0, hard-negative FPR is 0.0 and `cause_refs` misses are
   `_feature_target` and `auroc`) are reused verbatim.
 - **Single clean capture.** `run.sh` locks against concurrent runs, writes to
   a temporary log and moves it into place only on success, then verifies each
-  section heading appears exactly once. The current capture passes 9/9.
+  section heading appears exactly once. The current capture passes 10/10.
 - **No large files.** The task folder is small; v2.1 lives in the git-ignored
   `data/` directory, and `run.sh` prints its size.
 
@@ -456,24 +467,12 @@ negatives; recall is 1.0, hard-negative FPR is 0.0 and `cause_refs` misses are
 - **Disk.** v2.1 lives in git-ignored `data/`; its size is printed by the
   capture. The task folder stays small, but the lab Mac is tight on space.
 
-## Recommendation (the lead decides)
-
-Move any task that trains, selects or evaluates on the reference world to
-v2.1: **T04** (model zoo), **T05** (text channel re-run), **T07**
-(integration), **T11** (GPU readers), **T12** (owner adaptation), **T14**
-(taint/why graph), **T15** (frozen evaluation), and **T19** (minimal pairs).
-T03's structural code does not need retuning (its numbers barely move), but
-its regression runs should use v2.1 so the stale-thesis number is not flattered
-by incoherent negatives. T16 and the independent T02 worlds are unaffected
-because they do not use the reference generator. Keep `data/ref/` frozen as
-the v2 audit corpus; generate v2.1 from the same seeds as `data/ref_v21/`.
-
 ## Round 2 changes
 
 Round 1's review was `VERDICT: REVISE` with four provisional items. I fixed
 them in order of importance and re-ran the whole entry point; the current
 `check.log` is a single successful capture with the integrity check passing
-9/9.
+10/10.
 
 1. **Corrupted/duplicated `check.log` (most important).** The old log was
    written by two overlapping `run.sh` processes, so the second truncation
@@ -505,9 +504,9 @@ them in order of importance and re-ran the whole entry point; the current
    "never reads `meta`" claim and the schema's evaluation-only rule. It now
    infers the surface form from the first decisive ticker or company-name
    mention in the documents, never from `meta`, and a guard test flips
-   `meta.shifted` and asserts the findings are unchanged. I verified the
-   inference against all 3,200 v2 and 3,600 v2.1 episodes; every inferred flag
-   matches the generator's, so no finding count changed.
+   `meta.shifted` and asserts the findings are unchanged. The capture checks
+   the inference against all 3,200 v2 and 3,600 v2.1 episodes and prints
+   6,800/6,800 matches, so no finding count changed.
 
 I also added two measurement checks while I was in the code: the full-corpus
 `binding_error` recall table now also counts positives whose findings do not
@@ -535,3 +534,16 @@ What I did **not** change, and why:
   cases; I added only the one guard test for the `meta` inference. The new
   full-corpus `cause_refs` check lives in the reproducible analysis script so
   it checks every corpus positive rather than four seeds.
+
+## Recommendation (the lead decides)
+
+Move any task that trains, selects or evaluates on the reference world to
+v2.1: **T04** (model zoo), **T05** (text channel re-run), **T07**
+(integration), **T11** (GPU readers), **T12** (owner adaptation), **T14**
+(taint/why graph), **T15** (frozen evaluation), and **T19** (minimal pairs).
+T03's structural code does not need retuning (its numbers barely move), but
+its regression runs should use v2.1 so the stale-thesis number is not flattered
+by incoherent negatives. T16 and the independent T02 worlds are unaffected
+because they do not use the reference generator. Keep `data/ref/` frozen as
+the v2 audit corpus; generate v2.1 from the same seeds as `data/ref_v21/`.
+

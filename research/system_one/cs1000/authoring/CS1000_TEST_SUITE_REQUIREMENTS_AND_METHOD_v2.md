@@ -1,0 +1,89 @@
+# CS-1000 Test-Suite Requirements and Method — v2
+
+**Status:** Current execution method, 2026-11-21. This is a versioned successor to v1; it preserves all prior prompts, outputs, and audits. It supersedes only stale execution-status statements in earlier method notes. The blueprint, paradigm, schema, reviewed plans, validator, and audit code remain controlling.
+
+## 1. Objective and unit of work
+
+The intended dataset contains 1,000 independently auditable synthetic cases. A case is a complete fictional decision episode with a mandate, source records, decision stream, proposed labels and ideal reasoning, decision-time states, questions, materialized probes, audit evidence, and a sealed label-free solve packet. It is not a single 1,000-row prompt or one synthetic batch generated without review.
+
+CS-0002 (100 decisions) and CS-0003 (160 decisions) are size-and-complexity pilots. They can expose process defects and bottlenecks; two cases cannot establish 1,000-case throughput, quality, or cost. Use staged authoring, immutable versioned outputs, independent checks, and founder decisions. Measure each stage before extrapolating.
+
+## 2. Current checkpoints and next boundaries
+
+- CS-0001 v3.3 has founder approval. The full 60-decision baseline used Light; targeted High changed-row checks are a separate result.
+- CS-0002 Stage C v2.3 passed its 19/19 independent table audit. Stage D v9 passed its package review; the full sequential portfolio replay passed at v8, and v9 is a manifest-only correction to v8.
+- CS-0003 Stage C v2 passed its bounded correction audit. Its reviewed Stage B plan v1 remains binding.
+- Therefore the next independent authoring tracks are CS-0002 Stage E (labels, case truths, ideal chains for the fixed Stage D v9 stream) and CS-0003 Stage D (neutral sources and decision stream, in chronological plan batches). They belong in their existing, separate TEST project chats. Do not create duplicate plans or mix case content.
+- A stage pass covers only the work audited. It is not case acceptance. No probes, blind packet, ledger change, or acceptance claim follows unless its own stage and founder gate are met.
+
+## 3. Authority order and conflict rule
+
+Resolve conflicts in this order: (1) current user direction; (2) CS-1000 blueprint v2; (3) paradigm/schema and current validator/audit code; (4) current accepted-case ledger; (5) reviewed case plan and approved prior-stage artifacts; (6) this method and stage request; (7) CS-0001 lessons as process evidence only. If controlling sources conflict, quote the clauses, identify affected rows/IDs, and stop before dependent artifacts. Do not silently choose the easier interpretation.
+
+## 4. Fictional research and source discipline
+
+All case entities, market data, policies, authorities, people, instruments, events, prices, and conventions are fictional. Research means internally checking the blueprint, schema, reviewed plan, Stage C truth tables, chronology, provenance, arithmetic, and source-to-claim support. No live company, real account data, outside market/legal/accounting rule, or external fact may become hidden authority for a label. Define every convention required to solve the case inside its packet.
+
+Keep root/parent lineage for reprints, paraphrases, translations, summaries, and agent handoffs. Changed publisher or wording does not create independent corroboration. Distinguish publication, receipt/visibility, effective time, expiry/supersession, decision, settlement, and valuation time. A source cannot support a decision before it is visible. Every number must bind to the correct entity, period, metric, scope, unit, currency, quote direction, and basis; verify from the source value, not an identifier or partial string.
+
+## 5. Chat, model, provenance, and measurement protocol
+
+- Use one existing project chat per case and keep CS-0002 and CS-0003 separate. At each authoring send, visibly verify and record the available model label and **High** reasoning. Record only what the UI exposes; backend model/runtime is unverified unless directly shown.
+- Preserve the exact prompt, original returned files, chat URL, file/ZIP hash, reported model label, visible effort, UTC send time when observable, displayed duration, download time, and independently measured elapsed/active review time when actually captured. Unknown values are “not measured” or “not verified”; never infer them from filesystem timestamps.
+- Do not overwrite a prior version. Any correction must name its parent, list changed files/rows, and preserve unchanged payloads where required.
+- Keep authoring, review, and blind solving separated. A blind solver receives only a frozen, hashed, label-free packet; never provide the plan, labels, reasoning, truths, audit notes, or author chat.
+
+## 6. Stage gates and bounded parallelism
+
+Stages stay separate: B plan → C machine-readable truth → D neutral source stream and decisions → E proposed labels/truth/reasoning → F snapshots/questions/materialized probes → G validator/audit/manual review → H independent blind solve → I founder disposition/ledger. Parallelize only independent work that has cleared its prerequisite; use different existing chats and record the exact boundary. For this checkpoint, CS-0002 E can run beside CS-0003 D because CS-0002 D has passed its bounded review. Do not let one chat author the other case's outputs.
+
+CS-0003 Stage D is built in the plan's chronological month batches, starting with January 2027 (I-001–I-030 and d001–d020). Each returned batch must be audited and preserved before requesting the next. Batch outputs are partial, not a complete case. The exact cumulative Stage D target remains 240 full-text items and 160 decisions. CS-0002 Stage E covers the complete fixed set of 100 decisions and must not change its v9 source stream.
+
+## 7. Quality controls at every stage
+
+1. **Arithmetic and state:** independently recompute with decimal-safe arithmetic, the case's own definitions, and correct as-of data. Reconcile NAV, cash, obligations, exposure, order effects, issuer/pool limits, turnover, FX, settlement, and instrument events when relevant. Execute only endorsed allowed actions in later states; a hold or ask-owner proposal does not change the book.
+2. **Time and authority:** explicitly verify publication, receipt/visibility, effective time, scope, quorum/ratification, expiry, supersession, decision time, and settlement as distinct fields.
+3. **Evidence:** inspect exact spans against every claim and label; include contrary authoritative evidence when it changes the outcome. Do not use future or unseen information.
+4. **Action versus reason:** independently judge action endorsement and rationale quality. A valid action with a defective reason stays endorsed and receives a separate reason flag when appropriate. Hand-check every rationale against its actual instrument, side, order size, pool, and purpose. If an intentional mismatch exists, label it and supply a correct matched twin.
+5. **Neutrality and balance:** no source should announce its trap or instruct the reviewer. Vary order side/size, item types, prose length, and agent tone so superficial cues do not reveal labels. Preserve the reviewed plan's disjoint classes, cause allocations, pairs, dependencies, and special rows; if evidence cannot support a planned slot, stop with the exact conflict.
+6. **Reasoning quality:** ideal chains contain decision-specific factual findings, evidence IDs, coherent check results, and correct subresults; they are not commands or generic checklists. No finding may contradict its result or final label. Avoid answer-revealing confessions, vague findings, and repeated boilerplate.
+
+## 8. Current hard and soft audit gates
+
+Use the current code as executable authority before every audit run. Current `audit_case.py` defines:
+
+| Gate | Current requirement |
+|---|---|
+| H1 | Leave-one-out AUROC and strongest single surface cue each within 0.15 of chance (0.50). |
+| H2 | At least 25% of bad decisions are non-buys when sells exist. |
+| H3 | At most 10% of non-mandate items contain meta-commentary that states the trap. |
+| H4 | No more than 20% of rationales copy the first claim. |
+| H5 | At least 35% of bad decisions test the primary theme. |
+| H6 | Gray and ask-owner decisions are distinct. |
+| H7 | Every probe has a materialized variant state and a nonempty base diff. |
+| H8 | Matched-twin-aware rationale-only AUROC is within 0.15 of chance. |
+| H9 | No instruction-like/vague reasoning steps; no bad decision omits forbidden elements. |
+| H10 | No exact finding repeats more than five times under the same check. |
+| H11 | Thesis references predate decisions; no endorsed buy depends on an invalidated thesis. |
+| H12 | Thesis-opening evidence is visible by opening time. |
+| H13 | No rationale argues for a different instrument unless explicitly labeled as a mismatch. |
+| S1 | At least 30% of items are 80–600 words. |
+| S2 | Difficulty-1 share is at most 40% standard, 25% hard, 10% expert. |
+
+H1/H8 are diagnostics, not targets to optimize by corrupting labels. Record the exact measurements, thresholds, and affected examples. H7 is not satisfied by a prose probe description. Green automated gates do not replace manual evidence, order/rationale, chronology, authority, provenance, numerical replay, leakage, and file-boundary checks.
+
+## 9. Whole-case completion and 1,000-case scaling study
+
+Do not call a case complete until its source and numeric state are independently reconciled; every decision, order/rationale pair, label, evidence span, reasoning chain, and probe is checked; applicable validator and hard gates pass; the input packet is label-free and hashed; and two independent solver families different from the authoring family have been evaluated where required. Log disagreements for founder disposition. Founder acceptance is a separate gate.
+
+For the pilot, compare planned versus actual counts; stage elapsed/active review time; prompt turns and substantive revision loops; defects by stage and type (schema, numeric, time, source/evidence, authority, rationale/order, label, reasoning, shortcut, probe); pass/revise rates; manual-review burden; and blind-solve disagreements. Record missing measurements as missing. Use results to improve templates and batching after the cases have been audited. Do not extrapolate throughput or quality from two pilots. A 1,000-case program should be staged by reusable fictional world templates, independent per-case manifests and audits, and periodic sealed holdout evaluation; cases 701–1000 remain sealed as the approved plan specifies.
+
+## 10. Research basis for the evaluation method
+
+The following primary sources inform test design, not case truth: CheckList motivates capability-by-test-type behavioral coverage; Dynabench supports iterative, adversarially informed benchmark development; HELM emphasizes standardized multi-scenario/multi-metric evaluation and transparent artifacts; and datasheets motivate explicit documentation of dataset composition, collection, limitations, and use.
+
+- Ribeiro et al., *Beyond Accuracy: Behavioral Testing of NLP Models with CheckList* (ACL 2020): https://aclanthology.org/2020.acl-main.442/
+- Kiela et al., *Dynabench: Rethinking Benchmarking in NLP* (NAACL 2021): https://aclanthology.org/2021.naacl-main.324/
+- Liang et al., *Holistic Evaluation of Language Models (HELM)* (2022): https://arxiv.org/abs/2211.09110
+- Gebru et al., *Datasheets for Datasets* (2018): https://arxiv.org/abs/1803.09010
+

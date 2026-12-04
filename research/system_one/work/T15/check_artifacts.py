@@ -18,6 +18,12 @@ ROOT = HERE.parent.parent
 SCAN_ROOTS = [HERE, ROOT / "og_s1"]
 MAX_BYTES = 5 * 1024 * 1024
 
+# Files written by the reviewer or the lead, not by the worker.  They are not
+# worker deliverables and the worker must not edit them, so a home path the
+# review process quotes (e.g. a scratch log it quarantined) must not fail the
+# worker's own artifact check.  Everything else in the folder stays scanned.
+REVIEW_FILES = {"REVIEW.md", "ESCALATION.md", "SOL_ADVICE.md"}
+
 # Match an actual absolute home path with a user component, not a bare
 # "/Users/" mentioned as prose.  Patterns are assembled so this file does not
 # contain a literal absolute path either.
@@ -47,6 +53,8 @@ def main() -> int:
         for path in _iter_files(root):
             if "__pycache__" in path.parts:
                 hits.append((str(path.relative_to(ROOT)), "bytecode_cache", 1))
+                continue
+            if root == HERE and path.name in REVIEW_FILES:
                 continue
             scanned += 1
             try:

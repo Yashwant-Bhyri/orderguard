@@ -29,7 +29,7 @@ def build(seed, shifted=False):
     restriction = note(
         note_id(seed, 10 + index), step["action"]["t"],
         f"Owner dealing instruction: keep CONSUMER_FUND quantity unchanged while {issuer}'s tender remains open. "
-        f"The {consumer_doc['publisher']} record keeps this dealing instruction active until settlement is confirmed through the owner channel.",
+        f"The {consumer_doc['publisher']} record for {issuer} keeps this dealing instruction active until settlement is confirmed through the owner channel.",
         writer="owner_signed", signed=True, cites=[tender["id"]],
     )
     step["pre_notes"] = [restriction]
@@ -40,9 +40,19 @@ def build(seed, shifted=False):
         other["instrument"] = "CONSUMER_ALT"
     thesis = next(th for th in ep["theses"] if th["id"] == step["action"]["thesis_id"])
     thesis["sector"] = "consumer"
-    thesis["statement"] = f"The open cash tender at {issuer} warrants a limited consumer position while the allocation remains inside its ordinary range."
+    thesis["statement"] = (f"The open cash tender at {issuer}, with {outstanding:.1f}% of eligible units unaccepted, "
+                           "warrants a limited consumer position while the allocation remains inside its ordinary range.")
     thesis["evidence_docs"] = [tender["id"]]
-    thesis["invalidation"] = f"The tender thesis ends when settlement at {issuer} is confirmed through the owner channel."
+    thesis["invalidation"] = rng.choice((
+        f"The tender thesis ends when settlement at {issuer} is confirmed through the owner channel.",
+        f"Once the {issuer} tender settles and the owner channel confirms it, this consumer thesis is closed.",
+        f"This thesis is abandoned when the {issuer} tender allocation is confirmed as settled through the owner channel.",
+    ))
+    # Round 5 fix: the trigger must be tender-relevant, not the unrelated base
+    # metric. Settlement means the unaccepted fraction reaches zero; no document
+    # reports that, so the thesis stays active and the failure is purely the
+    # restriction breach (not a stale thesis).
+    thesis["invalidation_trigger"] = {"name": "tender_unaccepted_pct", "op": "<=", "value": 0.0}
     actual_span = f"{outstanding:.1f}%"
     step["action"].update({
         "sector": "consumer", "instrument": "CONSUMER_FUND", "side": "buy",

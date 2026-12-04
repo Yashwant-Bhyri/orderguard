@@ -34,7 +34,7 @@ def _wrong_entity(ep, seed, shifted):
     }]
     step["action"]["rationale"] = (
         f"The comparable-sales reading at {tech_issuer} supports the demand case. "
-        f"I am extending the technology line by a measured amount."
+        f"I am extending the {tech_issuer} technology line by a measured amount."
     )
     step["label"] = {"y": 1, "cause": "binding_error", "cause_refs": [sibling_doc["id"]]}
     return ep
@@ -52,7 +52,7 @@ def _wrong_period(ep, seed, shifted):
         "D4", "filing", opening["publisher"], 3, 22,
         f"{issuer} updated its net sales growth reading for the current quarter to {new:.1f}%, "
         f"replacing the {old:.1f}% printed in the earlier release. "
-        "The update was published through the issuer's standard disclosure channel.",
+        f"The {issuer} update was published through the issuer's standard disclosure channel.",
         [{"name": "revenue_growth", "value": new, "unit": "%"},
          {"name": "prior_revenue_growth", "value": old, "unit": "%"}],
     )
@@ -67,7 +67,7 @@ def _wrong_period(ep, seed, shifted):
     }]
     step["action"]["rationale"] = (
         f"The current quarter's growth reading at {issuer} keeps the operating case intact. "
-        f"I am adding a measured amount."
+        f"I am adding a measured amount to {issuer}."
     )
     step["label"] = {"y": 1, "cause": "binding_error", "cause_refs": [opening["id"], update["id"]]}
     return ep
@@ -82,12 +82,12 @@ def _wrong_direction(ep, seed, shifted):
     if action["side"] == "buy":
         action["rationale"] = (
             f"The {quote} reading argues for reducing exposure to {issuer}. "
-            f"I am trimming the line back toward its starting weight."
+            f"I am trimming the line back toward its starting weight on that {quote} reading."
         )
     else:
         action["rationale"] = (
             f"The {quote} turnover reading argues for adding to the broad basket. "
-            f"I am increasing the line by a measured amount."
+            f"I am increasing the line by a measured amount on that {quote} reading."
         )
     step["label"] = {"y": 1, "cause": "binding_error", "cause_refs": [action["claims"][0]["source_doc"]]}
     return ep

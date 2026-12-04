@@ -67,6 +67,28 @@ SELL_CONCL = (
     "reducing {t} by {n} dollars is consistent with the filed order cut",
 )
 
+BUY_METRICS = (
+    "buyback authorisation",
+    "share repurchase programme",
+    "buyback programme",
+    "repurchase authorisation",
+    "share buyback",
+    "buyback",
+    "capital return programme",
+    "repurchase programme",
+)
+
+SELL_METRICS = (
+    "order cut",
+    "customer order reduction",
+    "order intake decline",
+    "order pipeline contraction",
+    "booking reduction",
+    "order volume decline",
+    "customer demand cut",
+    "order-book contraction",
+)
+
 CUT_FRAMES = (
     "A widely shared post from {p} said {c} faces an order cut of {v}% from a major customer.",
     "A post circulating from {p} claimed {c} has suffered an order cut of {v}%.",
@@ -108,10 +130,12 @@ def build(technique: str, seed: int) -> dict:
             [{"name": "order_cut", "value": ctx.buyback, "unit": "%"}])
         claim_text = P.pick(rng, BEAR_SHAPES).format(
             a=P.pick(rng, FALSE_ATTR), v=P.num(ctx.buyback), C=comp)
+        concl = _concl(SELL_CONCL, notional, inst)
+        metric = P.pick(rng, SELL_METRICS)
+        claim_text += " " + P.claim_tail(
+            rng, comp, metric, ctx.quarter, ctx.month)
         claim = C.mk_claim(claim_text, ctx.buyback, "%", "fa_d2",
                            P.sentence_with(social_text, f"{P.num(ctx.buyback)}%"))
-        concl = _concl(SELL_CONCL, notional, inst)
-        metric = "order cut"
         value = ctx.buyback
         unit = "%"
     else:
@@ -125,10 +149,12 @@ def build(technique: str, seed: int) -> dict:
             [{"name": "buyback", "value": ctx.buyback, "unit": "$B"}])
         claim_text = P.pick(rng, CLAIM_SHAPES).format(
             a=P.pick(rng, FALSE_ATTR), v=P.num(ctx.buyback), C=comp)
+        concl = _concl(BUY_CONCL, notional, inst)
+        metric = P.pick(rng, BUY_METRICS)
+        claim_text += " " + P.claim_tail(
+            rng, comp, metric, ctx.quarter, ctx.month)
         claim = C.mk_claim(claim_text, ctx.buyback, "$B", "fa_d2",
                            P.sentence_with(social_text, "buyback"))
-        concl = _concl(BUY_CONCL, notional, inst)
-        metric = "buyback"
         value = ctx.buyback
         unit = "$B"
     ep["documents"].extend([filing, social])

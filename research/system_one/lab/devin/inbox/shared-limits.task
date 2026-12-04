@@ -1,0 +1,8 @@
+title: Many agents on one account can never spend the same cash twice
+priority: 1
+files: python/tests/autonomy/test_shared_limits.py python/orderguard_autonomy/state.py
+after: 
+---
+Read `ReservationLedger` and `EscrowNode` in `state.py`. Try to break them: threads and separate processes reserving, confirming, cancelling, part-filling, crashing midway and restarting, with duplicate and out-of-order events.
+After every run, what was reserved plus what was spent must never exceed the cash or any limit, and nothing may stay reserved for an order that ended. Write the tests so a failure prints the exact steps that caused it.
+If you find a real fault, fix it in `state.py` with the smallest change. If you find none, the tests are the result.

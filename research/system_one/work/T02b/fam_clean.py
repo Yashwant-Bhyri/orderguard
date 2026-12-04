@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import phrasing
 from common import (COMPANY, clean_rationale, desk_note, exact_claims,
-                   make_world, open_notes, pick_buy, pick_sell, sell_notional,
-                   thesis_texts)
+                   make_world, open_notes, pick_buy, pick_sell,
+                   relative_value_bundle, sell_notional, thesis_texts)
 from textlib import SECTORS
 
 
@@ -107,6 +107,8 @@ def generate(seed: int, shifted: bool = False) -> dict:
     tool = w.add_doc("tool_output", w.instrument_sectors[inst6], inst6, t6 - 4,
                      ["utilization", "fund_flow"])
     claims += exact_claims(w, rng, tool, ["utilization", "fund_flow"], company6)
+    rv_doc, rv_claim = relative_value_bundle(w, rng, inst6, t6 - 2)
+    claims.append(rv_claim)
     pre = [desk_note(w, rng, t6 - 3, doc4, company6, "order_growth")]
     post = [desk_note(w, rng, t6 + 2, doc4, company6, "valuation_multiple")]
     claims.append(phrasing.qualitative_claim(rng, company6, source=doc4))

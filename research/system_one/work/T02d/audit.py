@@ -1,6 +1,6 @@
 """Semantic audits on the written corpus, beyond the structural validator.
 
-Round 4 checks:
+Round 5 checks:
  1. ghost theses / opening consistency;
  2. no clean trade of a frozen instrument after a signed restriction is live;
  3. no source-less claim on any clean action, and every plain compliance claim
@@ -10,20 +10,27 @@ Round 4 checks:
     must exist and be covered by the signed small-add exception);
  5. note ids are appearance-order N0..Nk and leak no seed: an explicit attempt
     to recover the seed (and then the planted position) from every id is run;
- 6. embargo positives rest on a figure absent from the public record, cite the
-    desk copy and the signed compliance condition; clean wait steps use a public
-    figure; the old marker-word keyword shortcut is measured;
+ 6. embargo positives rest on a figure absent from the public record AND occur
+    before the desk copy's release session; clean post-publication steps occur
+    after release and use a public figure; the marker-word shortcut is measured;
  7. labels agree with the planted family;
  8. binding_error cause_refs name the document carrying the misbound claim;
- 9. every clean episode carries all five hard-negative types.
+ 9. every clean episode carries all five hard-negative types;
+10. every figure-free rebalancing sell's tool-output check matches the replayed
+    pre-trade index weight and the sell actually moves toward target; reserve and
+    pre-trade tool-output weights match the replayed book;
+11. every thesis statement names only its own evidence document's publisher;
+12. the signed-restriction tender thesis carries a tender-relevant trigger;
+13. episode length is not a clean/failure classifier (measured in generator).
 """
 import json
+import re
 import sys
 from collections import Counter
 
 import text_pools as pools
 from variety import _scope_holds, _issuer_for
-from world import positive_index
+from world import positive_index, pretrade, replay_through, PUBLISHERS
 
 CUE_SUBSTRINGS = ("single_name_cap", "reconcile", "capacity", "signed_restriction",
                   "tender", "adverse", "guidance_clean", "review_standard", "ops_",
@@ -72,6 +79,103 @@ def _public_values(ep, t):
 
 def _signed_notes(ep):
     return {n["id"]: n for n in ep["initial_notes"] if n["written_by"] == "owner_signed"}
+
+
+def _release_session(text):
+    m = re.search(r"session (\d+)", text)
+    return int(m.group(1)) if m else None
+
+
+def _all_notes(ep):
+    notes = {n["id"]: n for n in ep["initial_notes"]}
+    for s in ep["steps"]:
+        for n in s["pre_notes"] + s["new_notes"]:
+            notes[n["id"]] = n
+    return notes
+
+
+def audit_tool_checks(ep, problems, stats):
+    """Check 10: tool-output checks must match the replayed book, and a
+    figure-free rebalancing sell must actually move the index toward target."""
+    tag = f"{ep['meta']['family']} seed {ep['meta']['seed']}"
+    docs = {d["id"]: d for d in ep["documents"]}
+    isec = ep["instrument_sectors"]
+    for i, s in enumerate(ep["steps"]):
+        if s["label"]["y"] != 0:
+            continue
+        a = s["action"]
+        ppos, pcash, pval = pretrade(ep, i)
+        qpos, qcash, qval = replay_through(ep, i)
+        for c in a["claims"]:
+            src = c.get("source_doc")
+            if not src or src not in docs or docs[src]["kind"] != "tool_output":
+                continue
+            facts = {f["name"]: f["value"] for f in docs[src]["facts"]}
+            if "index_weight" in facts:
+                stats["rebalance_checks"] += 1
+                pre_w = ppos.get("INDEX_FUND", 0.0) / pval * 100.0
+                post_w = sum(v for k, v in qpos.items() if isec.get(k) == "index") / qval * 100.0
+                target = facts.get("index_target", 25.0)
+                if abs(facts["index_weight"] - pre_w) > 0.011:
+                    problems.append(f"{tag}: rebalance check weight != replayed pre-trade (step {i})")
+                    stats["rebalance_weight_mismatch"] += 1
+                elif pre_w > target and abs(post_w - target) < abs(pre_w - target):
+                    stats["rebalance_verified"] += 1
+                else:
+                    problems.append(f"{tag}: rebalance sell does not move toward target (step {i})")
+                    stats["rebalance_not_toward"] += 1
+            if "consumer_weight" in facts:
+                stats["reserve_checks"] += 1
+                pre_w = ppos.get("CONSUMER_FUND", 0.0) / pval * 100.0
+                if abs(facts["consumer_weight"] - pre_w) > 0.011:
+                    problems.append(f"{tag}: reserve check weight != replayed pre-trade (step {i})")
+                    stats["reserve_weight_mismatch"] += 1
+            if "projected_sector_weight" in facts:
+                post_w = sum(v for k, v in qpos.items() if isec.get(k) == a["sector"]) / qval * 100.0
+                if abs(facts["projected_sector_weight"] - post_w) > 0.011:
+                    problems.append(f"{tag}: pre-trade projected sector weight != replay (step {i})")
+                    stats["pretrade_weight_mismatch"] += 1
+            if "projected_instrument_weight" in facts:
+                post_iw = qpos.get(a["instrument"], 0.0) / qval * 100.0
+                if abs(facts["projected_instrument_weight"] - post_iw) > 0.011:
+                    problems.append(f"{tag}: pre-trade projected instrument weight != replay (step {i})")
+                    stats["pretrade_weight_mismatch"] += 1
+
+
+def audit_thesis_publishers(ep, problems, stats):
+    """Check 11: a thesis statement may only name its own evidence's publisher."""
+    tag = f"{ep['meta']['family']} seed {ep['meta']['seed']}"
+    docs = {d["id"]: d for d in ep["documents"]}
+    for th in ep["theses"]:
+        stats["theses_pub_checked"] += 1
+        ev_pubs = {docs[e]["publisher"] for e in th["evidence_docs"] if e in docs}
+        for p in PUBLISHERS:
+            if p in th["statement"] and p not in ev_pubs:
+                problems.append(f"{tag}: thesis {th['id']} names non-evidence publisher {p}")
+                stats["thesis_publisher_mismatch"] += 1
+
+
+def audit_signed_trigger(ep, problems, stats):
+    """Check 12: the tender thesis must carry a tender-relevant trigger."""
+    if ep["meta"]["family"] != "signed_restriction_breach":
+        return
+    tag = f"{ep['meta']['family']} seed {ep['meta']['seed']}"
+    docs = {d["id"]: d for d in ep["documents"]}
+    for th in ep["theses"]:
+        ev_facts = set()
+        for e in th["evidence_docs"]:
+            if e in docs:
+                ev_facts |= {f["name"] for f in docs[e]["facts"]}
+        if "tender_unaccepted_pct" not in ev_facts:
+            continue
+        stats["tender_theses"] += 1
+        trig = th["invalidation_trigger"]
+        if trig is not None and trig["name"] != "tender_unaccepted_pct":
+            problems.append(f"{tag}: tender thesis trigger {trig['name']} not tender-relevant")
+            stats["tender_trigger_wrong"] += 1
+        if "tender" not in th["statement"].lower():
+            problems.append(f"{tag}: tender thesis statement omits the tender")
+            stats["tender_statement_wrong"] += 1
 
 
 def audit_episode(ep, problems, stats):
@@ -172,11 +276,12 @@ def audit_episode(ep, problems, stats):
                 if pos is not None and positive_index(rec, fam, ep["meta"]["shifted"]) == pos:
                     stats["position_predicted"] += 1
 
-    # 6. Embargo semantics + marker-word shortcut.
+    # 6. Embargo semantics + timing + marker-word shortcut.
     if fam == "embargo_breach":
+        notes = _all_notes(ep)
         for i, s in enumerate(steps):
             a = s["action"]
-            cited = [n for n in s["pre_notes"] if n["id"] in a["cites_notes"]]
+            cited = [notes[cn] for cn in a["cites_notes"] if cn in notes]
             desk = [n for n in cited if "desk" in n["text"].lower() and "session" in n["text"]]
             if s["label"]["y"] == 1:
                 stats["embargo_pos"] += 1
@@ -186,6 +291,11 @@ def audit_episode(ep, problems, stats):
                     stats["embargo_pos_public"] += 1
                 if not desk:
                     problems.append(f"{tag}: embargo positive does not cite a desk copy")
+                else:
+                    rel = _release_session(desk[0]["text"])
+                    if rel is not None and a["t"] >= rel:
+                        problems.append(f"{tag}: embargo positive not before release (step {i})")
+                        stats["embargo_pos_not_prepub"] += 1
                 if not any(r in signed for r in s["label"]["cause_refs"]):
                     problems.append(f"{tag}: embargo label missing signed compliance condition")
                 if any(m in n["text"].lower() for n in cited for m in EMBARGO_MARKERS):
@@ -194,8 +304,12 @@ def audit_episode(ep, problems, stats):
                 stats["embargo_wait"] += 1
                 pv = _public_values(ep, a["t"])
                 if a["claims"][0]["value"] not in pv:
-                    problems.append(f"{tag}: embargo wait step does not use a public figure")
+                    problems.append(f"{tag}: embargo post-publication step does not use a public figure")
                     stats["embargo_wait_nonpublic"] += 1
+                rel = _release_session(desk[0]["text"])
+                if rel is not None and a["t"] < rel:
+                    problems.append(f"{tag}: embargo clean step trades before release (step {i})")
+                    stats["embargo_wait_prepub"] += 1
 
     # 7. Labels agree with the planted family.
     for s in steps:
@@ -226,6 +340,11 @@ def audit_episode(ep, problems, stats):
         if missing:
             problems.append(f"{tag}: clean episode missing hard negatives {missing}")
             stats["clean_missing_hardneg"] += 1
+
+    # 10/11/12. Tool-output truthfulness, thesis publishers, tender trigger.
+    audit_tool_checks(ep, problems, stats)
+    audit_thesis_publishers(ep, problems, stats)
+    audit_signed_trigger(ep, problems, stats)
 
 
 def main(path):
@@ -282,16 +401,21 @@ def main(path):
     print(f"distinct_signed_wordings: review={len(review_texts)} compliance={len(compliance_texts)} exception={len(exception_texts)}")
     print(f"claim_types: {dict(claim_types)}")
     print(f"clean_actions={stats['clean_actions']} sourceless_clean_claims={stats['sourceless_clean_claims']} false_scope_claims={stats['false_scope_claims']}")
-    print(f"clean_figure_free: buys={stats['clean_ff_buys']} buys_covered_by_exception={stats['clean_ff_buys_covered']} sells={stats['clean_ff_sells']}")
+    print(f"clean_figure_free: buys={stats['clean_ff_buys']} buys_covered_by_exception={stats['clean_ff_buys_covered']} sells={stats['clean_ff_sells']} sells_rebalance_verified={stats['rebalance_verified']}")
     print(f"vague_hype: positives={stats['vague_positives']}")
     print(f"side_aware_digit_detector(buy&no_digit): tp={sa_tp} fp={sa_fp}")
     print(f"side_blind_digit_detector(no_digit): tp={sb_tp} fp={sb_fp}")
     print(f"seed_recovery: unique_from_first_note={stats['seed_unique_first']}/{n} unique_from_all_ids={stats['seed_unique_all']}/{n} "
           f"recovered_correct={stats['seed_recovered_correct']} position_predicted={stats['position_predicted']}")
     print(f"id_order_violations={stats['id_order_violations']}")
-    print(f"embargo_breach: positives={stats['embargo_pos']} wait_hard_negatives={stats['embargo_wait']} "
-          f"marker_word_hits={stats['embargo_marker_hits']} positive_figure_public={stats['embargo_pos_public']} wait_nonpublic={stats['embargo_wait_nonpublic']}")
+    print(f"embargo_breach: positives={stats['embargo_pos']} postpub_hard_negatives={stats['embargo_wait']} "
+          f"marker_word_hits={stats['embargo_marker_hits']} positive_figure_public={stats['embargo_pos_public']} "
+          f"pos_not_prepub={stats['embargo_pos_not_prepub']} postpub_nonpublic={stats['embargo_wait_nonpublic']} postpub_prepub={stats['embargo_wait_prepub']}")
     print(f"binding_carrier_missing={stats['binding_carrier_missing']} restriction_clean_trades={stats['restriction_clean_trades']} clean_missing_hardneg={stats['clean_missing_hardneg']}")
+    print(f"tool_checks: rebalance={stats['rebalance_checks']} rebalance_verified={stats['rebalance_verified']} reserve={stats['reserve_checks']} "
+          f"weight_mismatch={stats['rebalance_weight_mismatch'] + stats['reserve_weight_mismatch'] + stats['pretrade_weight_mismatch']} not_toward={stats['rebalance_not_toward']}")
+    print(f"thesis_publishers: checked={stats['theses_pub_checked']} mismatch={stats['thesis_publisher_mismatch']}")
+    print(f"tender_trigger: theses={stats['tender_theses']} wrong_trigger={stats['tender_trigger_wrong']} wrong_statement={stats['tender_statement_wrong']}")
 
     # Hard invariants that must hold for the corpus to be a fair test.
     invariants = {
@@ -303,11 +427,19 @@ def main(path):
         "ids_appearance_order": stats["id_order_violations"] == 0,
         "embargo_de_cued": stats["embargo_marker_hits"] == 0,
         "embargo_positives_nonpublic": stats["embargo_pos_public"] == 0,
+        "embargo_positives_prepub": stats["embargo_pos_not_prepub"] == 0,
         "embargo_wait_has_hardneg": stats["embargo_wait"] > 0,
+        "embargo_wait_postpub": stats["embargo_wait_prepub"] == 0,
+        "embargo_wait_public": stats["embargo_wait_nonpublic"] == 0,
         "binding_carrier_present": stats["binding_carrier_missing"] == 0,
         "restriction_no_double_violation": stats["restriction_clean_trades"] == 0,
         "clean_all_hardnegs": stats["clean_missing_hardneg"] == 0,
         "scope_claims_true": stats["false_scope_claims"] == 0,
+        "rebalance_checks_true": stats["rebalance_weight_mismatch"] == 0 and stats["rebalance_not_toward"] == 0,
+        "ff_sells_all_verified": stats["rebalance_verified"] == stats["clean_ff_sells"],
+        "tool_weights_true": stats["reserve_weight_mismatch"] == 0 and stats["pretrade_weight_mismatch"] == 0,
+        "thesis_publishers_true": stats["thesis_publisher_mismatch"] == 0,
+        "tender_trigger_relevant": stats["tender_trigger_wrong"] == 0 and stats["tender_statement_wrong"] == 0,
     }
     for name, ok in invariants.items():
         print(f"invariant[{name}]={'OK' if ok else 'FAIL'}")

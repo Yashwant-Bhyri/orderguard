@@ -1,0 +1,66 @@
+{
+ "balance": {
+  "sql": "SELECT value FROM (SELECT period_end, value FROM figures WHERE measure='closing available balance' AND who LIKE '%demand%reserve%') ORDER BY period_end DESC LIMIT 1",
+  "cannot": null
+ },
+ "lowest": {
+  "sql": "SELECT min(value) FROM (SELECT period_end, value FROM figures WHERE measure='closing available balance' AND who LIKE '%demand%reserve%')",
+  "cannot": null
+ },
+ "ap_feb": {
+  "sql": "SELECT sum(amount) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND due_date LIKE '2026-02%'",
+  "cannot": null
+ },
+ "ap_mar": {
+  "sql": "SELECT coalesce(sum(amount),0) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND due_date LIKE '2026-03%'",
+  "cannot": null
+ },
+ "ap_big": {
+  "sql": "SELECT count(*) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND amount>=70000",
+  "cannot": null
+ },
+ "ap_next14": {
+  "sql": "SELECT coalesce(sum(amount),0) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND due_date BETWEEN :today AND date(:today,'+13 days')",
+  "cannot": null
+ },
+ "ap_next7": {
+  "sql": "SELECT count(*) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND due_date BETWEEN :today AND date(:today,'+6 days')",
+  "cannot": null
+ },
+ "ap_april": {
+  "sql": "SELECT count(*)>0 FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND due_date LIKE '2026-04%' AND amount>=60000",
+  "cannot": null
+ },
+ "ap_elm": {
+  "sql": "SELECT coalesce(sum(amount),0) FROM scheduled_cash_items WHERE reference LIKE 'AP-%' AND counterparty LIKE 'Elm Coil%'",
+  "cannot": null
+ },
+ "ar_lattice": {
+  "sql": "SELECT coalesce(sum(amount),0) FROM scheduled_cash_items WHERE reference LIKE 'AR-%' AND counterparty LIKE 'Lattice%'",
+  "cannot": null
+ },
+ "ar_late": {
+  "sql": "SELECT count(*) FROM scheduled_cash_items WHERE reference LIKE 'AR-%' AND due_date<:today",
+  "cannot": null
+ },
+ "payroll": {
+  "sql": "SELECT min(due_date) FROM scheduled_cash_items WHERE kind='payroll' AND due_date>=:today",
+  "cannot": null
+ },
+ "floor": {
+  "sql": "SELECT value FROM rules WHERE topic LIKE '%floor%' AND kind IN ('limit','exception') AND value IS NOT NULL AND coalesce(effective_from,'')<=:today AND (effective_until IS NULL OR effective_until>:today) ORDER BY effective_until IS NULL, known_from DESC LIMIT 1",
+  "cannot": null
+ },
+ "halcyon": {
+  "sql": "SELECT count(*)>0 FROM bank_entries WHERE direction='credit' AND (reference LIKE '%HGC-4418%' OR description LIKE '%HGC-4418%')",
+  "cannot": null
+ },
+ "prc": {
+  "sql": "SELECT amount FROM scheduled_cash_items WHERE reference='PRC-2274'",
+  "cannot": null
+ },
+ "below": {
+  "sql": "SELECT count(DISTINCT period_end) FROM (SELECT period_end, value FROM figures WHERE measure='closing available balance' AND who LIKE '%demand%reserve%') WHERE value<500000",
+  "cannot": null
+ }
+}

@@ -35,7 +35,7 @@ def generate(seed, shifted=False):
         refs = []
     tid = b.thesis(
         f"{co} can compound with {claimed} of {val:.1f}% underpinning the {s} call.",
-        s, t, [d], prose.invalidation(rng, f[0], f[1], s, 0.0),
+        s, t, [d], prose.invalidation(rng, f[0], f[1], s, 0.0, unit=f[2]),
         {"name": "forward_guidance_growth", "op": "<", "value": 0.0}, "active")
     notional = round(size * rng.uniform(0.35, 0.7), 2)
     b.step(t, s, inst, "buy", notional, tid, True, [c],

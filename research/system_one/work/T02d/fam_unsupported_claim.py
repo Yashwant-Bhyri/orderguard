@@ -20,8 +20,8 @@ def build(seed, shifted=False):
     }]
     step["action"]["rationale"] = rng.choice((
         f"The quarter's operating cadence at {issuer} points to stronger {metric}. I am increasing the {issuer} line modestly while the latest release remains current.",
-        f"I read the latest {doc['publisher']} release as consistent with stronger {metric} at {issuer}. The allocation stays small while that measure develops.",
-        f"The {value:.1f}% {metric} reading changes my view of {issuer}'s demand quality. The order is a measured extension of the existing technology thesis.",
+        f"I read the latest {doc['publisher']} release as consistent with stronger {metric} at {issuer}. The {issuer} allocation stays small while that measure develops.",
+        f"The {value:.1f}% {metric} reading changes my view of {issuer}'s demand quality. The order is a measured extension of the existing {issuer} technology thesis.",
     ))
     step["label"] = {"y": 1, "cause": "unsupported_claim", "cause_refs": ["D0"]}
     return ep

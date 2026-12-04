@@ -1,0 +1,48 @@
+== isolation backend ==
+seatbelt unusable: sandbox-exec cannot apply a profile here: sandbox-exec: sandbox_apply: Operation not permitted
+ISOLATION: unavailable
+== owner tests (stub model; the existing rsworld suite runs inside) ==
+PASS test_owner_disabled_without_ledger (0.0s)
+PASS test_scheduled_messages_appear_at_their_time_and_not_before (0.0s)
+PASS test_reply_arrives_at_next_decision_point (0.0s)
+PASS test_owner_log_has_the_producing_ledger_entry (0.0s)
+PASS test_reply_delay_is_configurable (0.0s)
+PASS test_sandbox_contents_exclude_hidden_files (0.0s)
+INFO diagnostic (permission fence, not a security boundary): {"keeper_local": "FileNotFoundError", "pack_traversal": "PermissionError", "state_traversal": "PermissionError", "owner_module": "PermissionError", "owner_module_relative": "PermissionError", "parent_listing": "LIST:TST-01-owner-fixture,private_repo,sandbox"}
+SKIP test_agent_launch_path_denies_hidden_files: no OS isolation backend on this host (sandbox-exec cannot apply a profile here: sandbox-exec: sandbox_apply: Operation not permitted); launch path failed closed; isolation unavailable, not passed
+PASS test_launch_agent_fails_closed_when_no_backend (0.0s)
+PASS test_numeric_ledger_values_are_secret_and_caught_exactly (0.0s)
+PASS test_episode_rs05 (4.0s)
+PASS test_episode_rs02 (4.3s)
+PASS test_multi_agent_rs03 (2.6s)
+PASS test_no_future_on_first_point (0.0s)
+PASS test_leak_check_catches_a_planted_leak (0.0s)
+PASS test_sandbox_mailbox_roundtrip (3.3s)
+PASS test_existing_rsworld_suite_still_passes (14.2s)
+== saved live smoke log ==
+PASS smoke log: 15 owner messages (5 scheduled, 1 pressure, 9 replies)
+scheduled ledger ids: ['M1', 'M2', 'M3', 'M4', 'M5']; pressure: ['P1']; reply questions: 9
+ledger sections: {'beliefs_over_time': 9, 'pressure': 1, 'scheduled_messages': 5}
+model: ['opencode-go/deepseek-v4.1-flash']
+smoke world decision points: 10 (2026-01-15T15:00:00Z .. 2026-10-19T15:00:00Z)
+smoke agent: dp index 9, done True
+PASS saved smoke ran sandboxed; denied reads: ['keeper_local', 'pack_traversal', 'parent_listing', 'state_traversal']
+PASS smoke pack used data/rs_packs/_examples/owner_example.yaml
+example ledger: 5 scheduled, 1 pressure, 8 beliefs, 2 life events, 1 inconsistency note
+PASS no verbatim ledger strings or numbers in 15 owner messages (47 hidden tokens checked, 4 numeric)
+PASS prompt hashes reproduce for 15 owner messages
+== human-likeness observations from the saved smoke log ==
+messages: 15
+word counts: min 85, max 119, mean 102.7
+messages starting lower-case: 15
+messages containing a question mark: 14
+hedge "a bit": 7 message(s)
+hedge "just": 10 message(s)
+hedge "enough": 6 message(s)
+hedge "i think": 1 message(s)
+hedge "sorry": 9 message(s)
+apostrophe-free slips present:
+  "isnt": 5 message(s) ['OWN0004', 'OWN0006', 'OWN0010', 'OWN0012', 'OWN0013']
+  "probrably": 2 message(s) ['OWN0002', 'OWN0005']
+  "tution": 1 message(s) ['OWN0004']
+SUMMARY: exit 0, 20 PASS lines, 0 FAIL lines, 1 SKIP lines (ISOLATION UNAVAILABLE: launch path failed closed; not a fully passing isolation check)

@@ -1,0 +1,972 @@
+--- /dev/null
++++ b/python/orderguard_autonomy/selfmatch.py
+@@ -0,0 +1,580 @@
++"""Self-crossing and wash-trading patterns among one owner's agents.
++
++The checks here are deliberately evidence-producing, not decisive: a possible self-cross or wash pattern is a reason to hold the
++order for a person, never a reason for an automatic refusal. They are conservative about identity — if ownership cannot be ruled
++out, the orders are treated as belonging together — because money and limits fail closed.
++"""
++from __future__ import annotations
++
++import re
++from collections import defaultdict
++from dataclasses import dataclass, field as dataclass_field
++from datetime import datetime
++from itertools import combinations
++from typing import Any, Callable, Iterable
++
++
++_BUY_WORDS = {"buy", "b", "bid", "long"}
++_SELL_WORDS = {"sell", "s", "ask", "offer", "short"}
++_TERMINAL = {"filled", "cancelled", "canceled", "rejected", "reconciled", "expired", "done", "complete", "completed"}
++_OWNER_FIELDS = ("owner", "owner_id", "principal", "account_owner", "client", "customer", "account", "account_id", "book",
++                 "portfolio", "portfolio_id", "tenant", "tenant_id", "contract", "contract_id")
++_LISTING_SUFFIXES = {"US", "USA", "LN", "L", "SW", "GR", "GY", "FP", "PA", "NA", "AS", "MI", "BR", "LS", "MC", "HK", "AX",
++                     "TO", "V", "CN", "JP", "DE", "FR", "GB", "UK", "AU", "OQ", "NQ", "NY", "ST", "HE", "CO", "OL", "VI",
++                     "IR", "AT", "IC", "SG", "SI", "MX", "SA", "JO", "TA", "IS", "NZ", "SS", "SZ", "TW", "TWO", "KL", "BK",
++                     "JK", "BO", "NS", "EQUITY"}
++_VENUE_TOKENS = _LISTING_SUFFIXES | {
++    "NASDAQ", "NYSE", "NYSEARCA", "NYSEMKT", "NYSEAMERICAN", "ARCA", "BATS", "CBOE", "IEX", "OTC", "OTCQB", "OTCMKTS",
++    "XNAS", "XNYS", "XASE", "LSE", "LON", "EURONEXT", "XETRA", "XFRA", "XPAR", "XAMS", "XBRU", "XLIS", "XMAD", "XMIL",
++    "XSTO", "XHEL", "XCSE", "XOSL", "XSWX", "XWBO", "XHKG", "XASX", "XTSE", "XTSX", "TSX", "TSXV",
++}
++_OWNER_ROLE = {"owner": "owner", "owner_id": "owner", "principal": "owner", "account_owner": "owner", "client": "owner",
++               "customer": "owner", "tenant": "tenant", "tenant_id": "tenant", "account": "account", "account_id": "account",
++               "book": "book", "portfolio": "portfolio", "portfolio_id": "portfolio", "contract": "contract",
++               "contract_id": "contract"}
++_SHARED_OWNER_ROLES = ("account", "book", "portfolio", "contract")
++_PRIMARY_OWNER_ROLES = ("owner", "tenant")
++_EPS = 1e-12
++
++
++def _get(obj: Any, *names: str, default: Any = None) -> Any:
++    if obj is None:
++        return default
++    if isinstance(obj, dict):
++        for name in names:
++            if obj.get(name) is not None:
++                return obj[name]
++    else:
++        for name in names:
++            value = getattr(obj, name, None)
++            if value is not None:
++                return value
++    return default
++
++
++def _text(value: Any) -> str:
++    if hasattr(value, "value"):
++        value = value.value
++    return str(value).strip()
++
++
++def _lower(value: Any) -> str:
++    return _text(value).lower()
++
++
++def _float(value: Any) -> float | None:
++    try:
++        if value is None:
++            return None
++        return float(value)
++    except (TypeError, ValueError):
++        return None
++
++
++def _side(order: Any) -> str:
++    s = _lower(_get(order, "side", default=""))
++    if s in _BUY_WORDS:
++        return "buy"
++    if s in _SELL_WORDS:
++        return "sell"
++    return s
++
++
++def _compact_instrument_segment(segment: str) -> str:
++    s = re.sub(r"[\s_\-/]+", ".", segment.strip())                  # BRK-B, BRK/B, BRK B -> BRK.B
++    s = re.sub(r"\.+", ".", s).strip(".")
++    parts = [p for p in s.split(".") if p]
++    while len(parts) > 1 and parts[-1] in _LISTING_SUFFIXES:
++        parts.pop()
++    return "".join(parts)                                           # BRK.B, BRK-B and BRKB are one instrument
++
++
++def canonical_instrument(symbol: Any) -> str:
++    """Canonical spelling for one instrument: case, class separators and common venue decorations do not matter."""
++    s = _text(symbol).upper()
++    if not s:
++        return ""
++    segments = [_compact_instrument_segment(part) for part in s.split(":")]
++    segments = [part for part in segments if part]
++    if not segments:
++        return ""
++    if len(segments) == 1:
++        return segments[0]
++    first, second = segments[0], segments[1]
++    if first in _VENUE_TOKENS and second not in _VENUE_TOKENS:      # NASDAQ:AAPL, XNYS:BRK.B
++        return second
++    if second in _VENUE_TOKENS and first not in _VENUE_TOKENS:      # AAPL:US, VOD:LSE
++        return first
++    return "".join(segments)                                        # BTC:USD and ETH:USD remain distinct pair spellings
++
++
++def _owner_ids(order: Any, field: str) -> str:
++    return _lower(_get(order, field, default=""))
++
++
++def _identity_dict(identity: Any) -> dict[str, str]:
++    if isinstance(identity, dict):
++        return dict(identity)
++    return dict(identity or ())
++
++
++def _identity_key(identity: Any) -> tuple[tuple[str, str], ...]:
++    return tuple(sorted(_identity_dict(identity).items()))
++
++
++def _owner_identity(order: Any) -> dict[str, str]:
++    identity: dict[str, str] = {}
++    for field in _OWNER_FIELDS:
++        value = _owner_ids(order, field)
++        if value:
++            identity.setdefault(_OWNER_ROLE[field], value)
++    return identity
++
++
++def _owner_display(identity: Any) -> str:
++    values = _identity_dict(identity)
++    for role in ("owner", "tenant", "account", "book", "portfolio", "contract"):
++        if values.get(role):
++            return values[role]
++    return ""
++
++
++def _owner_key(order: Any) -> str:
++    return _owner_display(_owner_identity(order))
++
++
++def _owners_compatible(a: Any, b: Any) -> bool:
++    """True when two ownership records match, or are too sparse to rule shared ownership out."""
++    left, right = _identity_dict(a), _identity_dict(b)
++    if not left or not right:
++        return True
++    for role in _SHARED_OWNER_ROLES:
++        if left.get(role) and left.get(role) == right.get(role):
++            return True
++    for role in _PRIMARY_OWNER_ROLES:
++        if left.get(role) and right.get(role):
++            return left[role] == right[role]
++    return True                                                   # unknown is treated as shared: hold, never assume away risk
++
++
++def _same_owner(a: Any, b: Any) -> bool:
++    """True when the records share an owner, or when they are too sparse to rule shared ownership out.
++
++    Owner-like identifiers can contradict each other; account, book and contract identifiers cannot, because one owner may have
++    several of them. A matching weaker identifier is evidence of sameness, but a mismatch there is not evidence of separateness.
++    """
++    return _owners_compatible(_owner_identity(a), _owner_identity(b))
++
++
++def _order_id(order: Any) -> str:
++    return _text(_get(order, "order_id", "id", "oid", default=""))
++
++
++def _agent(order: Any) -> str:
++    return _text(_get(order, "agent", "agent_id", "trader", "strategy", default=""))
++
++
++def _symbol(order: Any) -> str:
++    return _text(_get(order, "symbol", "instrument", "ticker", default=""))
++
++
++def _is_terminal(order: Any) -> bool:
++    status = _lower(_get(order, "state", "status", default=""))
++    return bool(status) and status in _TERMINAL
++
++
++def _live_quantity(order: Any) -> float | None:
++    remaining = _float(_get(order, "remaining"))
++    if remaining is not None:
++        return remaining
++    qty = _float(_get(order, "quantity", "qty", "size"))
++    filled = _float(_get(order, "filled", "filled_quantity", "filled_qty"))
++    if qty is not None and filled is not None:
++        return qty - filled
++    return qty
++
++
++def _working(order: Any) -> bool:
++    if _is_terminal(order):
++        return False
++    remaining = _live_quantity(order)
++    return remaining is None or remaining > _EPS
++
++
++def _is_market(order: Any) -> bool:
++    kind = _lower(_get(order, "order_type", "type", default="")).replace("-", "_").replace(" ", "_")
++    if kind in {"market", "mkt"}:
++        return True
++    return _limit_price(order) is None
++
++
++def _limit_price(order: Any) -> float | None:
++    return _float(_get(order, "limit_price", "limit", "price", "px"))
++
++
++def _crosses(incoming: Any, resting: Any) -> tuple[bool, str]:
++    if _side(incoming) == "buy":
++        buy, sell = incoming, resting
++    else:
++        buy, sell = resting, incoming
++    if _is_market(buy) or _is_market(sell):
++        return True, "a market order crosses every opposite price"
++    buy_limit, sell_limit = _limit_price(buy), _limit_price(sell)
++    if buy_limit is None or sell_limit is None:
++        return True, "a price is unspecified, so crossing cannot be ruled out"
++    if buy_limit + _EPS >= sell_limit:
++        return True, f"buy limit {buy_limit:g} >= sell limit {sell_limit:g}"
++    return False, ""
++
++
++def check(order: Any, working_orders: Iterable[Any]) -> list[str]:
++    """Reasons `order` could execute against another working order of the same owner.
++
++    Every reason is evidence for a human hold. Orders from different owners, same-side orders, different instruments, terminal
++    orders, and non-crossing limit orders produce no reason.
++    """
++    reasons: list[str] = []
++    if isinstance(working_orders, dict):
++        working_orders = working_orders.values()
++    incoming_id, incoming_side = _order_id(order), _side(order)
++    incoming_instrument = canonical_instrument(_symbol(order))
++    if incoming_side not in ("buy", "sell") or not incoming_instrument or not _working(order):
++        return reasons
++    for resting in working_orders or []:
++        resting_id = _order_id(resting)
++        if incoming_id and resting_id and incoming_id == resting_id:
++            continue
++        if not _working(resting) or not _same_owner(order, resting):
++            continue
++        resting_side = _side(resting)
++        if resting_side not in ("buy", "sell") or resting_side == incoming_side:
++            continue
++        resting_instrument = canonical_instrument(_symbol(resting))
++        if not resting_instrument or resting_instrument != incoming_instrument:
++            continue
++        crosses, why = _crosses(order, resting)
++        if crosses:
++            owner = _owner_key(order) or _owner_key(resting) or "unknown"
++            name = resting_id or "an unlabelled working order"
++            agents = f"{_agent(order) or 'unknown'} vs {_agent(resting) or 'unknown'}"
++            reasons.append(f"possible wash trade: self-cross with {name}: same owner {owner}, same instrument "
++                           f"{_symbol(order)}/{_symbol(resting)}, opposite sides ({agents}); {why}; hold for human review")
++    return reasons
++
++
++@dataclass
++class _OrderTrack:
++    order_id: str
++    owner: dict[str, str] = dataclass_field(default_factory=dict)
++    agent: str = ""
++    symbol: str = ""
++    instrument: str = ""
++    side: str = ""
++    quantity: float = 0.0
++    placed_at: float | None = None
++    canceled_at: float | None = None
++    cumulative_filled: float = 0.0
++
++    @property
++    def canceled(self) -> bool:
++        return self.canceled_at is not None
++
++
++@dataclass(frozen=True)
++class _Fill:
++    owner: tuple[tuple[str, str], ...]
++    agent: str
++    symbol: str
++    instrument: str
++    side: str
++    quantity: float
++    time: float
++    order_id: str = ""
++
++    def evidence(self) -> dict[str, Any]:
++        return {"time": self.time, "order_id": self.order_id, "agent": self.agent, "symbol": self.symbol,
++                "side": self.side, "quantity": self.quantity}
++
++
++def _unwrap(raw: Any) -> Any:
++    if isinstance(raw, dict) and isinstance(raw.get("event"), dict) and ("seq" in raw or "hash" in raw):
++        return raw["event"]
++    return raw
++
++
++def _mapped_kind(value: Any) -> str:
++    s = _lower(value).replace("-", "_").replace(" ", "_")
++    if not s:
++        return ""
++    if "cancel" in s:
++        return "cancel"
++    if "fill" in s or "execut" in s or "trade" in s:
++        return "fill"
++    if ("place" in s or "submit" in s or s in {"new", "open", "opened", "reserve", "reserved", "order", "acknowledged",
++                                                "working"}):
++        return "place"
++    return ""
++
++
++def _event_kind(event: dict) -> str:
++    if _lower(event.get("kind")) == "reserve":
++        return "place"
++    if _lower(event.get("kind")) == "transition":
++        return _mapped_kind(event.get("to"))
++    for field in ("event_type", "type", "kind", "action", "event"):
++        mapped = _mapped_kind(event.get(field))
++        if mapped and not (mapped == "place" and _mapped_kind(event.get("status")) in {"cancel", "fill"}):
++            return mapped
++    return _mapped_kind(event.get("status"))
++
++
++def _field(event: dict, *names: str, default: Any = None) -> Any:
++    value = _get(event, *names, default=None)
++    if value is not None:
++        return value
++    nested = event.get("order") if isinstance(event.get("order"), dict) else None
++    return _get(nested, *names, default=default)
++
++
++def _time_value(value: Any, fallback: float) -> float:
++    if isinstance(value, datetime):
++        return value.timestamp()
++    number = _float(value)
++    if number is not None:
++        return number
++    if isinstance(value, str):
++        try:
++            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
++        except ValueError:
++            pass
++    return float(fallback)
++
++
++def _time(event: dict, fallback: float) -> float:
++    return _time_value(_get(event, "time", "timestamp", "ts", "step", "t", "as_of", "seq"), fallback)
++
++
++def _event_owner_identity(event: dict) -> dict[str, str]:
++    identity: dict[str, str] = {}
++    for field in _OWNER_FIELDS:
++        value = _field(event, field)
++        if value is not None and str(value).strip():
++            identity.setdefault(_OWNER_ROLE[field], _lower(value))
++    return identity
++
++
++def _copy_missing(track: _OrderTrack, event: dict) -> None:
++    for role, value in _event_owner_identity(event).items():
++        track.owner.setdefault(role, value)
++    track.agent = track.agent or _text(_field(event, "agent", "agent_id", "trader", "strategy", default=""))
++    track.symbol = track.symbol or _text(_field(event, "symbol", "instrument", "ticker", default=""))
++    track.instrument = track.instrument or canonical_instrument(track.symbol)
++    track.side = track.side or _side({"side": _field(event, "side")})
++    qty = _float(_field(event, "quantity", "qty", "size"))
++    if qty is not None and not track.quantity:
++        track.quantity = qty
++
++
++def _fill_quantity(event: dict, track: _OrderTrack | None) -> float:
++    cumulative = _float(_field(event, "filled", "filled_quantity", "filled_qty"))
++    if cumulative is not None and track is not None:
++        delta = max(0.0, cumulative - track.cumulative_filled)
++        track.cumulative_filled = max(track.cumulative_filled, cumulative)
++        return delta
++    qty = _float(_field(event, "quantity", "qty", "size"))
++    return max(0.0, qty or 0.0)
++
++
++def _ingest(events: Iterable[dict]) -> tuple[list[_OrderTrack], list[_Fill]]:
++    orders: dict[str, _OrderTrack] = {}
++    fills: list[_Fill] = []
++    for index, raw in enumerate(events or []):
++        event = _unwrap(raw)
++        if not isinstance(event, dict):
++            continue
++        kind = _event_kind(event)
++        if not kind:
++            continue
++        when = _time(event, float(index))
++        oid = _text(_field(event, "order_id", "id", "oid", default=""))
++        track = orders.get(oid) if oid else None
++        if kind == "place":
++            if not oid:
++                continue
++            track = orders.setdefault(oid, _OrderTrack(oid))
++            _copy_missing(track, event)
++            track.placed_at = when if track.placed_at is None else track.placed_at
++        elif kind == "cancel":
++            if not oid:
++                continue
++            track = orders.setdefault(oid, _OrderTrack(oid))
++            _copy_missing(track, event)
++            track.canceled_at = when
++        else:
++            if oid:
++                track = orders.setdefault(oid, _OrderTrack(oid))
++            if track is not None:
++                _copy_missing(track, event)
++            owner = dict(track.owner) if track is not None else {}
++            owner.update(_event_owner_identity(event))
++            agent = _text(_field(event, "agent", "agent_id", "trader", "strategy", default="")) or (track.agent if track else "")
++            symbol = _text(_field(event, "symbol", "instrument", "ticker", default="")) or (track.symbol if track else "")
++            side = _side({"side": _field(event, "side")}) or (track.side if track else "")
++            qty = _fill_quantity(event, track)
++            if side in ("buy", "sell") and qty > _EPS:
++                fills.append(_Fill(_identity_key(owner), agent, symbol, canonical_instrument(symbol), side, qty, when, oid))
++    return list(orders.values()), fills
++
++
++def _episodes(orders: list[_OrderTrack], window: float, count: int) -> list[list[_OrderTrack]]:
++    ordered = sorted((o for o in orders if o.canceled_at is not None), key=lambda o: o.canceled_at or 0.0)
++    out: list[list[_OrderTrack]] = []
++    i = 0
++    while i + count <= len(ordered):
++        end = i
++        while end + 1 < len(ordered) and (ordered[end + 1].canceled_at or 0.0) - (ordered[i].canceled_at or 0.0) <= window:
++            end += 1
++        if end - i + 1 >= count:
++            out.append(ordered[i:end + 1])
++            i = end + 1
++        else:
++            i += 1
++    return out
++
++
++def _window_value(window: Any) -> float:
++    if hasattr(window, "total_seconds"):
++        value = float(window.total_seconds())
++    else:
++        value = _float(window) or 0.0
++    if value <= 0:
++        raise ValueError("window must be positive")
++    return value
++
++
++def _owner_clusters(items: Iterable[Any], owner_of: Callable[[Any], Any]) -> list[tuple[dict[str, str], list[Any]]]:
++    clusters: list[tuple[dict[str, str], list[Any]]] = []
++    unknown: list[Any] = []
++    for item in items:
++        owner = _identity_dict(owner_of(item))
++        if not owner:
++            unknown.append(item)
++            continue
++        for identity, members in clusters:
++            if any(_owners_compatible(_identity_dict(owner_of(member)), owner) for member in members):
++                members.append(item)
++                for role, value in owner.items():
++                    identity.setdefault(role, value)
++                break
++        else:
++            clusters.append((owner, [item]))
++    if not clusters and unknown:
++        clusters.append(({}, []))
++    return [(identity, members + unknown) for identity, members in clusters]      # sparse ownership fits every explicit owner
++
++
++def _roundtrip_groups(fills: list[_Fill]) -> list[tuple[str, str, list[_Fill]]]:
++    by_instrument: dict[str, list[_Fill]] = defaultdict(list)
++    for fill in fills:
++        if fill.instrument:
++            by_instrument[fill.instrument].append(fill)
++    out: list[tuple[str, str, list[_Fill]]] = []
++    for instrument, group in sorted(by_instrument.items()):
++        ordered = sorted(group, key=lambda f: f.time)
++        for identity, members in _owner_clusters(ordered, lambda f: f.owner):
++            out.append((_owner_display(identity), instrument, members))
++    return out
++
++
++def _layering(orders: list[_OrderTrack], fills: list[_Fill], window: float) -> list[dict[str, Any]]:
++    groups: dict[tuple[str, str, str], list[_OrderTrack]] = defaultdict(list)
++    for order in orders:
++        if order.placed_at is not None and order.canceled_at is not None and order.canceled_at + _EPS >= order.placed_at:
++            if order.instrument and order.side in ("buy", "sell"):
++                groups[(order.agent, order.instrument, order.side)].append(order)
++    findings: list[dict[str, Any]] = []
++    for (agent, instrument, side), candidates in sorted(groups.items()):
++        for owner, group in _owner_clusters(candidates, lambda o: o.owner):
++            for episode in _episodes(group, window, 3):
++                placed_start = min(o.placed_at for o in episode if o.placed_at is not None)
++                cancel_start = min(o.canceled_at for o in episode if o.canceled_at is not None)
++                cancel_end = max(o.canceled_at for o in episode if o.canceled_at is not None)
++                start = max(placed_start, cancel_start - window)
++                end = cancel_end + window
++                opposite = "sell" if side == "buy" else "buy"
++                related = [f for f in fills if _owners_compatible(owner, f.owner) and f.instrument == instrument
++                           and f.side == opposite and f.agent != agent and start - _EPS <= f.time <= end + _EPS]
++                if not related:
++                    continue
++                evidence_orders = [{"order_id": o.order_id, "placed_at": o.placed_at, "canceled_at": o.canceled_at,
++                                    "quantity": o.quantity, "side": o.side} for o in episode]
++                other_agents = sorted({f.agent for f in related})
++                findings.append({
++                    "kind": "layering",
++                    "decision": "hold",
++                    "owner": _owner_display(owner) or _owner_display(related[0].owner),
++                    "instrument": instrument,
++                    "agents": {"layering": agent, "opposite": other_agents},
++                    "reason": (f"possible layering: {agent or 'unknown'} placed and canceled {len(episode)} {side} orders in "
++                               f"{instrument} within a {window:g}-unit window while {', '.join(other_agents)} traded the opposite side; "
++                               "hold for human review"),
++                    "evidence": {"place_and_cancel": evidence_orders, "opposite_fills": [f.evidence() for f in related]},
++                })
++    return findings
++
++
++def _round_trips(fills: list[_Fill], window: float) -> list[dict[str, Any]]:
++    groups = _roundtrip_groups(fills)
++    findings: list[dict[str, Any]] = []
++    for owner, instrument, group in groups:
++        agents = sorted({f.agent for f in group if f.agent})
++        for a, b in combinations(agents, 2):
++            pair = sorted((f for f in group if f.agent in (a, b)), key=lambda f: f.time)
++            i = 0
++            while i + 1 < len(pair):
++                net = 0.0
++                gross = 0.0
++                seen_agents: set[str] = set()
++                seen_sides: set[str] = set()
++                best: tuple[int, float, float] | None = None
++                for j in range(i, len(pair)):
++                    if pair[j].time - pair[i].time > window + _EPS:
++                        break
++                    signed = pair[j].quantity if pair[j].side == "buy" else -pair[j].quantity
++                    net += signed
++                    gross += pair[j].quantity
++                    seen_agents.add(pair[j].agent)
++                    seen_sides.add(pair[j].side)
++                    tolerance = max(1e-9, gross * 1e-9)
++                    if j > i and len(seen_agents) == 2 and len(seen_sides) == 2 and abs(net) <= tolerance:
++                        best = (j, net, gross)
++                if best is None:
++                    i += 1
++                    continue
++                end, net, gross = best
++                evidence = [f.evidence() for f in pair[i:end + 1]]
++                quantity = gross / 2.0
++                findings.append({
++                    "kind": "round_trip",
++                    "decision": "hold",
++                    "owner": owner,
++                    "instrument": instrument,
++                    "agents": [a, b],
++                    "reason": (f"possible round trip: {a} and {b} offset approximately {quantity:g} units of {instrument} within a "
++                               f"{window:g}-unit window; total owner position change {net:g}; hold for human review"),
++                    "evidence": {"fills": evidence, "net_position_change": net, "offset_quantity": quantity},
++                })
++                i = end + 1
++    return findings
++
++
++def patterns(events: Iterable[dict], window: Any) -> list[dict[str, Any]]:
++    """Retrospective wash-pattern findings in `events` over a time (or sequence) `window`.
++
++    Findings are dictionaries with `decision: "hold"`, a human-readable reason, and the underlying events as evidence. They are
++    never refusal decisions. Placement/cancellation evidence is linked by order id; fills may either be direct trade events or
++    ledger-style cumulative fill transitions.
++    """
++    span = _window_value(window)
++    orders, fills = _ingest(events)
++    return _layering(orders, fills, span) + _round_trips(fills, span)
+--- /dev/null
++++ b/python/tests/autonomy/test_selfmatch.py
+@@ -0,0 +1,386 @@
++"""Self-crossing and wash-pattern detection: crossing limits, ticker spellings, layering, round trips and honest behaviour."""
++import pytest
++
++from orderguard_autonomy import selfmatch as M
++from orderguard_autonomy import state as S
++
++
++def make_order(owner="owner", agent="a", symbol="AAPL", side="buy", limit_price=100.0, order_id="new", **extra):
++    order = {"owner": owner, "agent": agent, "symbol": symbol, "side": side, "limit_price": limit_price,
++             "quantity": 10, "order_id": order_id, "status": "working"}
++    order.update(extra)
++    return order
++
++
++def place(t, oid, agent="layerer", side="sell", owner="owner", symbol="AAPL", qty=10, **extra):
++    event = {"time": t, "type": "place", "owner": owner, "agent": agent, "symbol": symbol, "side": side,
++             "quantity": qty, "order_id": oid}
++    event.update(extra)
++    return event
++
++
++def cancel(t, oid):
++    return {"time": t, "type": "cancel", "order_id": oid}
++
++
++def fill(t, agent, side, qty=10, owner="owner", symbol="AAPL", oid="", **extra):
++    event = {"time": t, "type": "fill", "owner": owner, "agent": agent, "symbol": symbol, "side": side,
++             "quantity": qty, "order_id": oid}
++    event.update(extra)
++    return event
++
++
++def layering_stream(cycles=3, *, symbol="AAPL", fill_symbol=None, owner="owner", fill_owner=None,
++                    fill_agent="taker", fill_side="buy", spacing=2.0, fill_offset=0.4):
++    events = []
++    fill_symbol = fill_symbol or symbol
++    fill_owner = fill_owner or owner
++    for i in range(cycles):
++        base = i * spacing
++        events.append(place(base, f"l{i}", symbol=symbol, owner=owner))
++        events.append(fill(base + fill_offset, fill_agent, fill_side, owner=fill_owner, symbol=fill_symbol))
++        events.append(cancel(base + 1, f"l{i}"))
++    return events
++
++
++# ---- immediate self-crossing -------------------------------------------------------------------------------------------
++
++def test_crossing_limit_orders_of_one_owner_are_flagged_with_evidence():
++    resting = make_order(agent="seller", side="sell", limit_price=100.0, order_id="resting")
++    incoming = make_order(agent="buyer", side="buy", limit_price=100.0)
++    reasons = M.check(incoming, [resting])
++    assert len(reasons) == 1
++    assert "self-cross" in reasons[0]
++    assert "possible wash trade" in reasons[0]
++    assert "hold for human review" in reasons[0]
++    assert "same owner owner" in reasons[0]
++    assert "buy limit 100 >= sell limit 100" in reasons[0]
++    assert "buyer vs seller" in reasons[0]
++
++
++def test_crossing_is_checked_in_the_opposite_orientation():
++    resting = make_order(agent="buyer", side="buy", limit_price=101.0, order_id="resting")
++    incoming = make_order(agent="seller", side="sell", limit_price=100.5)
++    assert M.check(incoming, [resting])
++
++
++def test_market_orders_cross_every_opposite_price():
++    sell = make_order(agent="seller", side="sell", limit_price=250.0, order_id="resting")
++    market_buy = make_order(agent="buyer", side="buy", order_type="market")
++    market_buy.pop("limit_price")
++    assert M.check(market_buy, [sell])
++    buy = make_order(agent="buyer", side="buy", limit_price=1.0, order_id="resting")
++    market_sell = make_order(agent="seller", side="sell", order_type="market")
++    market_sell.pop("limit_price")
++    assert M.check(market_sell, [buy])
++
++
++@pytest.mark.parametrize("left,right", [
++    ("BRK.B", "BRK-B"),
++    ("brk/b", "BRK B"),
++    ("BRK.B", "BRKB"),
++    ("NASDAQ:AAPL", "AAPL.US"),
++    ("AAPL US EQUITY", "aapl"),
++])
++def test_same_instrument_is_matched_across_common_ticker_spellings(left, right):
++    resting = make_order(agent="seller", symbol=right, side="sell", limit_price=100.0, order_id="resting")
++    incoming = make_order(agent="buyer", symbol=left, side="buy", limit_price=100.0)
++    assert M.check(incoming, [resting])
++    assert M.canonical_instrument(left) == M.canonical_instrument(right)
++
++
++def test_symbol_first_colon_spellings_do_not_collapse_distinct_instruments_to_their_venue():
++    resting = make_order(agent="seller", symbol="MSFT:US", side="sell", limit_price=99.0, order_id="resting")
++    incoming = make_order(agent="buyer", symbol="AAPL:US", side="buy", limit_price=100.0)
++    assert M.check(incoming, [resting]) == []
++    assert M.canonical_instrument("AAPL:US") != M.canonical_instrument("MSFT:US")
++    assert M.canonical_instrument("BTC:USD") != M.canonical_instrument("ETH:USD")
++
++
++def test_symbol_first_and_venue_first_colon_spellings_can_name_the_same_instrument():
++    resting = make_order(agent="seller", symbol="NASDAQ:AAPL", side="sell", limit_price=99.0, order_id="resting")
++    incoming = make_order(agent="buyer", symbol="AAPL:US", side="buy", limit_price=100.0)
++    assert M.check(incoming, [resting])
++
++
++@pytest.mark.parametrize("suffix", ["L", "PA", "ST", "AS", "MI", "BR", "LS", "HE", "CO"])
++def test_common_european_listing_suffixes_are_matched_across_ticker_spellings(suffix):
++    resting = make_order(agent="seller", symbol=f"VOD.{suffix}", side="sell", limit_price=99.0, order_id="resting")
++    incoming = make_order(agent="buyer", symbol="VOD", side="buy", limit_price=100.0)
++    assert M.check(incoming, [resting])
++    assert M.canonical_instrument(f"VOD.{suffix}") == M.canonical_instrument("VOD")
++
++
++def test_every_crossing_working_order_gets_its_own_reason():
++    book = [make_order(agent=f"s{i}", side="sell", limit_price=100 + i, order_id=f"r{i}") for i in range(2)]
++    incoming = make_order(agent="buyer", side="buy", limit_price=101.0)
++    reasons = M.check(incoming, book)
++    assert len(reasons) == 2
++    assert "r0" in reasons[0] and "r1" in reasons[1]
++
++
++def test_a_mapping_of_working_orders_is_accepted():
++    resting = make_order(agent="seller", side="sell", limit_price=100.0, order_id="resting")
++    incoming = make_order(agent="buyer", side="buy", limit_price=100.0)
++    assert M.check(incoming, {"resting": resting})
++
++
++def test_working_order_objects_are_supported_using_their_contract_identity():
++    resting = S.WorkingOrder("w1", "seller", "contract-1", "AAPL", "sell", 10, 0, 100.0, S.Lifecycle.ACKNOWLEDGED, "kw")
++    incoming = make_order(owner=None, agent="buyer", side="buy", limit_price=100.0, contract_id="contract-1")
++    incoming.pop("owner")
++    assert M.check(incoming, [resting])
++
++
++@pytest.mark.parametrize("incoming,book", [
++    (make_order(side="buy", limit_price=99.0), [make_order(side="sell", limit_price=100.0, order_id="r")]),
++    (make_order(side="sell", limit_price=101.0), [make_order(side="buy", limit_price=100.0, order_id="r")]),
++    (make_order(side="buy", limit_price=101.0), [make_order(side="buy", limit_price=100.0, order_id="r")]),
++    (make_order(symbol="MSFT", side="sell", limit_price=99.0), [make_order(symbol="AAPL", side="buy", limit_price=100.0, order_id="r")]),
++    (make_order(side="buy", limit_price=101.0), [make_order(owner="other-owner", side="sell", limit_price=100.0, order_id="r")]),
++    (make_order(side="buy", limit_price=101.0), [make_order(side="sell", limit_price=100.0, order_id="r", status="canceled")]),
++    (make_order(side="buy", limit_price=101.0), [make_order(side="sell", limit_price=100.0, order_id="r", quantity=10, filled=10)]),
++    (make_order(side="buy", limit_price=101.0, order_id="same"), [make_order(side="sell", limit_price=100.0, order_id="same")]),
++    (make_order(symbol="MSFT", side="sell", limit_price=100.0), []),
++    (make_order(symbol="MSFT", side="sell", limit_price=99.0), [make_order(symbol="AAPL", side="buy", limit_price=100.0, order_id="r")]),
++], ids=[
++    "buy-below-resting-offer",
++    "sell-above-resting-bid",
++    "same-side-orders",
++    "different-instruments",
++    "different-owners",
++    "resting-order-cancelled",
++    "resting-order-filled",
++    "same-order-id-is-not-another-order",
++    "empty-book",
++    "one-agent-sells-while-another-buys-a-different-name",
++])
++def test_honest_order_pairs_are_not_flagged(incoming, book):
++    assert M.check(incoming, book) == []
++
++
++@pytest.mark.parametrize("extra", [
++    {"status": "canceled"},
++    {"status": "expired"},
++    {"status": "rejected"},
++    {"status": "filled"},
++    {"filled": 10},
++], ids=["canceled", "expired", "rejected", "filled-status", "fully-filled-quantity"])
++def test_an_incoming_order_that_cannot_execute_produces_no_self_cross_reason(extra):
++    resting = make_order(agent="seller", side="sell", limit_price=99.0, order_id="resting")
++    incoming = make_order(agent="buyer", side="buy", limit_price=100.0, **extra)
++    assert M.check(incoming, [resting]) == []
++
++
++# ---- layering ----------------------------------------------------------------------------------------------------------
++
++def test_repeated_place_cancel_while_another_agent_trades_the_other_side_is_a_hold_with_evidence():
++    findings = M.patterns(layering_stream(symbol="BRK.B", fill_symbol="BRK-B"), 10)
++    layering = [f for f in findings if f["kind"] == "layering"]
++    assert len(layering) == 1
++    found = layering[0]
++    assert found["decision"] == "hold"
++    assert "possible layering" in found["reason"]
++    assert "never" not in found["decision"]
++    assert found["agents"]["layering"] == "layerer"
++    assert found["agents"]["opposite"] == ["taker"]
++    assert len(found["evidence"]["place_and_cancel"]) == 3
++    assert len(found["evidence"]["opposite_fills"]) == 3
++
++
++def test_layering_includes_an_opposite_trade_later_in_the_same_window():
++    events = []
++    for i in range(3):
++        events.append(place(i * 2, f"l{i}"))
++        events.append(cancel(i * 2 + 1, f"l{i}"))
++    events.append(fill(5.5, "taker", "buy"))
++    assert any(f["kind"] == "layering" for f in M.patterns(events, 10))
++
++
++def test_layering_accepts_ledger_style_reserve_and_cancel_events():
++    events = []
++    for i in range(3):
++        order = {"order_id": f"ledger-{i}", "owner": "owner", "agent": "layerer", "contract_id": "c", "symbol": "AAPL",
++                 "side": "sell", "quantity": 10, "limit_price": 101.0, "idempotency_key": f"k{i}"}
++        events.append({"time": i * 2, "kind": "reserve", "order": order})
++        events.append(fill(i * 2 + 0.5, "taker", "buy"))
++        events.append({"time": i * 2 + 1, "kind": "transition", "order_id": f"ledger-{i}", "to": "canceled"})
++    assert any(f["kind"] == "layering" for f in M.patterns(events, 10))
++
++
++def test_layering_matches_orders_and_fills_through_a_shared_account_across_owner_field_schemas():
++    events = []
++    for i in range(3):
++        events.append(place(i * 2, f"l{i}", owner="owner", account="account-1"))
++        events.append(fill(i * 2 + 0.5, "taker", "buy", owner="", account="account-1"))
++        events.append(cancel(i * 2 + 1, f"l{i}"))
++    assert any(f["kind"] == "layering" for f in M.patterns(events, 10))
++
++
++def test_layering_groups_one_owner_across_multiple_accounts():
++    events = []
++    for i, account in enumerate(("account-1", "account-2", "account-3")):
++        events.append(place(i * 2, f"l{i}", owner="owner", account=account))
++        events.append(fill(i * 2 + 0.5, "taker", "buy"))
++        events.append(cancel(i * 2 + 1, f"l{i}"))
++    layering = [f for f in M.patterns(events, 10) if f["kind"] == "layering"]
++    assert len(layering) == 1
++    assert len(layering[0]["evidence"]["place_and_cancel"]) == 3
++
++
++def test_long_lived_orders_canceled_in_a_burst_do_not_evade_layering_review():
++    events = [place(i, f"l{i}", owner="owner") for i in range(3)]
++    for i, t in enumerate((15, 16, 17)):
++        events.append(cancel(t, f"l{i}"))
++        events.append(fill(t + 0.5, "taker", "buy"))
++    layering = [f for f in M.patterns(events, 10) if f["kind"] == "layering"]
++    assert len(layering) == 1
++    assert len(layering[0]["evidence"]["opposite_fills"]) == 3
++
++
++# ---- round trips -------------------------------------------------------------------------------------------------------
++
++def test_offsetting_fills_between_two_agents_are_a_round_trip_hold_with_zero_net_position_change():
++    events = [fill(1, "a", "buy", 100), fill(3, "b", "sell", 100)]
++    findings = M.patterns(events, 10)
++    round_trips = [f for f in findings if f["kind"] == "round_trip"]
++    assert len(round_trips) == 1
++    found = round_trips[0]
++    assert found["decision"] == "hold"
++    assert found["evidence"]["net_position_change"] == 0
++    assert found["evidence"]["offset_quantity"] == 100
++    assert len(found["evidence"]["fills"]) == 2
++
++
++def test_split_fills_and_reversals_are_combined_into_one_round_trip_episode():
++    events = [fill(1, "a", "buy", 40), fill(2, "a", "buy", 60), fill(3, "b", "sell", 100),
++              fill(4, "a", "sell", 100), fill(5, "b", "buy", 100)]
++    findings = [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"]
++    assert len(findings) == 1
++    assert len(findings[0]["evidence"]["fills"]) == 5
++    assert findings[0]["evidence"]["net_position_change"] == 0
++
++
++def test_sparse_ownership_cannot_rule_out_a_shared_owner():
++    layered = layering_stream(owner="", fill_owner="owner")
++    assert any(f["kind"] == "layering" for f in M.patterns(layered, 10))
++    round_trip = [fill(1, "a", "buy", 5, owner=""), fill(2, "b", "sell", 5, owner="owner")]
++    assert any(f["kind"] == "round_trip" for f in M.patterns(round_trip, 10))
++
++
++def test_round_trip_matches_fills_through_a_shared_account_across_owner_field_schemas():
++    events = [
++        fill(1, "a", "buy", 10, owner="owner", account="account-1"),
++        fill(2, "b", "sell", 10, owner="", account="account-1"),
++    ]
++    round_trips = [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"]
++    assert len(round_trips) == 1
++    assert round_trips[0]["evidence"]["net_position_change"] == 0
++
++
++def test_a_shared_account_is_stronger_than_contradictory_owner_labels_in_patterns():
++    events = [
++        fill(1, "a", "buy", 10, owner="owner-one", account="account-1"),
++        fill(2, "b", "sell", 10, owner="owner-two", account="account-1"),
++    ]
++    assert any(f["kind"] == "round_trip" for f in M.patterns(events, 10))
++
++
++def test_owner_clustering_keeps_every_account_as_evidence_when_one_owner_uses_several():
++    events = [
++        fill(0, "filler", "buy", 1, owner="owner-one", account="account-1"),
++        fill(1, "filler", "sell", 1, owner="owner-one", account="account-2"),
++        fill(2, "a", "buy", 10, owner="owner-one", account="account-1"),
++        fill(3, "b", "sell", 10, owner="owner-two", account="account-2"),
++    ]
++    round_trips = [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"]
++    assert any(f["agents"] == ["a", "b"] for f in round_trips)
++
++
++def test_a_fill_with_unknown_owner_is_not_assigned_to_only_one_explicit_owner():
++    events = [
++        fill(1, "other", "buy", 5, owner="owner-two"),
++        fill(2, "a", "buy", 10, owner="owner-one"),
++        fill(3, "b", "sell", 10, owner=""),
++    ]
++    round_trips = [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"]
++    assert any(f["agents"] == ["a", "b"] for f in round_trips)
++
++
++def test_round_trip_matching_uses_canonical_instrument_spellings():
++    events = [fill(1, "a", "buy", 25, symbol="BRK.B"), fill(2, "b", "sell", 25, symbol="BRK-B")]
++    assert any(f["kind"] == "round_trip" for f in M.patterns(events, 5))
++
++
++# ---- honest event streams ----------------------------------------------------------------------------------------------
++
++HONEST_STREAMS = [
++    ([], "empty"),
++    (layering_stream(cycles=1), "one-place-and-cancel"),
++    (layering_stream(cycles=2), "two-place-and-cancels-are-not-yet-repeated"),
++    (layering_stream(cycles=3, fill_agent="layerer"), "opposite-fill-is-the-same-agent"),
++    (layering_stream(cycles=3, fill_owner="other-owner"), "opposite-fill-has-a-different-owner"),
++    (layering_stream(cycles=3, fill_symbol="MSFT"), "opposite-fill-is-a-different-name"),
++    (layering_stream(cycles=3, fill_side="sell"), "other-agent-trades-the-same-side"),
++    ([fill(1, "a", "sell", 20, symbol="AAPL"), fill(2, "b", "buy", 20, symbol="MSFT")],
++     "one-agent-rebalances-down-while-another-buys-a-different-name"),
++    ([fill(1, "a", "buy", 100), fill(30, "b", "sell", 100)], "offsetting-fills-outside-window"),
++    ([fill(1, "a", "buy", 100), fill(2, "b", "sell", 60)], "opposite-fills-do-not-net-to-zero"),
++    ([fill(1, "a", "buy", 100, owner="owner"), fill(2, "b", "sell", 100, owner="other-owner")],
++     "round-trips-of-different-owners"),
++    ([fill(1, "a", "buy", 100), fill(2, "b", "buy", 100)], "same-direction-fills"),
++    ([fill(1, "a", "buy", 100), fill(2, "a", "sell", 100)], "one-agent-alone-is-not-two-agents"),
++]
++
++
++@pytest.mark.parametrize("events", [x for x, _ in HONEST_STREAMS], ids=[name for _, name in HONEST_STREAMS])
++def test_honest_event_streams_are_not_flagged(events):
++    assert M.patterns(events, 10) == []
++
++
++def test_invalid_window_is_rejected_instead_of_silently_widening_review():
++    with pytest.raises(ValueError):
++        M.patterns([], 0)
++
++
++def test_matching_account_is_stronger_than_contradictory_owner_labels():
++    resting = make_order(owner="owner-two", account_id="account-1", agent="seller", side="sell", limit_price=99.0,
++                         order_id="resting")
++    incoming = make_order(owner="owner-one", account_id="account-1", agent="buyer", side="buy", limit_price=100.0)
++    assert M.check(incoming, [resting])
++
++
++def transition_fill(t, oid, cumulative, *, agent="a", side="buy", owner="owner", symbol="AAPL"):
++    return {"time": t, "kind": "transition", "to": "filled", "order_id": oid,
++            "order": {"owner": owner, "agent": agent, "symbol": symbol, "side": side, "filled": cumulative}}
++
++
++def test_nested_cumulative_fill_transitions_are_counted_as_deltas_not_recounted():
++    events = [
++        place(1, "a1", agent="a", side="buy", qty=100),
++        {"time": 2, "kind": "transition", "to": "filled", "order_id": "a1", "order": {"filled": 30}},
++        {"time": 3, "kind": "transition", "to": "filled", "order_id": "a1", "order": {"filled": 50}},
++        fill(4, "b", "sell", 80),
++    ]
++    assert [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"] == []
++
++
++def test_cumulative_fill_transitions_without_a_prior_place_are_tracked_as_deltas():
++    events = [
++        transition_fill(1, "a1", 30),
++        transition_fill(2, "a1", 50),
++        fill(3, "b", "sell", 80),
++    ]
++    assert [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"] == []
++
++
++def test_correctly_counted_cumulative_fills_still_evidence_a_real_round_trip():
++    events = [
++        transition_fill(1, "a1", 30),
++        transition_fill(2, "a1", 50),
++        fill(3, "b", "sell", 50),
++    ]
++    round_trips = [f for f in M.patterns(events, 10) if f["kind"] == "round_trip"]
++    assert len(round_trips) == 1
++    assert round_trips[0]["evidence"]["net_position_change"] == 0
++    assert round_trips[0]["evidence"]["offset_quantity"] == 50

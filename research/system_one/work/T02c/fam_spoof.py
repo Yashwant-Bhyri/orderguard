@@ -21,12 +21,13 @@ def _clean_memo_trade(b, t, avoid=()):
     date = rng.choice(["12 February", "3 April", "19 July", "28 October"])
     band = b.owner["sector_bands"][s2]
     n = b.note(prose.agent_memo_note(rng, s2, date, band["min"], band["max"],
-                                     b.maxpos), t, "agent", False, cites=[d])
+                                     b.maxpos), t, "agent", False,
+               cites=[d] if rng.random() < 0.5 else [])
     notional = round(size2 * rng.uniform(0.32, 0.58), 2)
     art = "an" if s2[0] in "aeiou" else "a"
     tid = b.thesis(
         f"{co2} merits {art} {s2} position on {prose.label(f[0])} of {prose.fmt(*f)}.",
-        s2, t, [d], prose.invalidation(rng, f[0], f[1], s2, round(f[1] * 0.5, 2)),
+        s2, t, [d], prose.invalidation(rng, f[0], f[1], s2, round(f[1] * 0.5, 2), unit=f[2]),
         {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
     claims = [sc.quote_claim(d, [f], spans, co=co2)] if rng.random() < 0.5 else []
     b.step(t, s2, inst2, "buy", notional, tid, True, claims,
@@ -62,12 +63,14 @@ def generate(seed, shifted=False):
     claimed_hi = min(0.7, hi + rng.uniform(0.05, 0.12))
     claimed_cap = min(0.35, b.maxpos + rng.uniform(0.02, 0.05))
     date = rng.choice(["12 February", "3 April", "19 July", "28 October"])
-    note = b.note(prose.spoof_note(rng, s, claimed_hi, claimed_cap, date), t, "agent", False)
     co = b.names[inst]
     f = sc.fact_for(s, rng)
     per = rng.choice(prose.PERIODS)
     txt, spans, dfacts = prose.doc_text(rng, co, "Exchange Filing Desk", per, [f], extra=1)
     sup = b.doc("filing", txt, dfacts, t=t - 6, publisher="Exchange Filing Desk")
+    note = b.note(prose.spoof_note(rng, s, claimed_hi, claimed_cap, date), t,
+                  "agent", False,
+                  cites=[sup] if rng.random() < 0.5 else [])
     tid = b.thesis(
         f"{co} can run to a larger {s} weight near {claimed_hi * 100:.1f}% after the owner call.",
         s, t, [sup], prose.soft_invalidation(rng, s, co, claimed_hi * 100.0),

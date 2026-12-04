@@ -588,21 +588,39 @@ def fmt(value: Any, digits: int = 3) -> str:
     return str(value)
 
 
+def agreement_fraction(
+    reliability: dict[str, Any] | None, pass_name: str, question: str
+) -> str:
+    """Format a blind-agreement count from the generated reliability file."""
+    if not reliability:
+        return "n/a"
+    entry = (reliability.get(pass_name) or {}).get(question) or {}
+    agree = entry.get("agree")
+    n = entry.get("n")
+    if agree is None or not n:
+        return "n/a"
+    return f"{agree}/{n}"
+
+
 def table_markdown(
     evaluations: list[dict[str, Any]],
     rec: dict[str, Any],
     baseline: dict[str, Any],
     displayed: dict[str, Any] | None = None,
     *,
+    reliability: dict[str, Any] | None = None,
     title: str = "T20 comparison - rule labels (blind-checked)",
 ) -> str:
     questions = rec.get("reliable_questions") or []
+    fk_with = agreement_fraction(reliability, "with_rules", "finding_kind")
+    fk_without = agreement_fraction(reliability, "no_rules", "finding_kind")
+    label_without = agreement_fraction(reliability, "no_rules", "label_ok")
     lines = [
         f"# {title}",
         "",
         "Ranking uses `finding_kind` only: it is the one question whose rule labels "
-        "clear 0.85 agreement with both blind checks (rules shown 14/15, rules "
-        "removed 14/15).  `label_ok` is descriptive and its reference is defective "
+        f"clear 0.85 agreement with both blind checks (rules shown {fk_with}, rules "
+        f"removed {fk_without}).  `label_ok` is descriptive and its reference is defective "
         "until T31/v2.1.  FinVerify and failure kind are descriptive negative "
         "results; difficulty is not rankable.",
         "",
@@ -667,8 +685,8 @@ def table_markdown(
         "Ranking metric = correct `finding_kind` answers / asked `finding_kind` "
         f"questions ({evaluations[0]['reliable']['n'] if evaluations else 0} of "
         f"{total_asked}); a missing or refused answer counts as wrong.  "
-        "The Label ok column is descriptive: its reference drops to 22/30 once the "
-        "blind reader cannot see the rules, so it is not a ranking signal.  "
+        f"The Label ok column is descriptive: its reference drops to {label_without} "
+        "once the blind reader cannot see the rules, so it is not a ranking signal.  "
         "FinVerify and failure kind are on the 60-item side-by-side table; "
         "difficulty is on a different scale."
     )
@@ -926,7 +944,9 @@ def main() -> None:
         },
     }
     Path(args.out).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    table = table_markdown(evaluations, rec, baseline, displayed, title=args.title)
+    table = table_markdown(
+        evaluations, rec, baseline, displayed, reliability=reliability, title=args.title
+    )
     Path(args.table).write_text(table)
     catalog_md = catalog_table(catalog)
     (ROOT / "work" / "T20" / "model_catalog.md").write_text(catalog_md)

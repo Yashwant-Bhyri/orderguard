@@ -1,0 +1,3 @@
+The CS-0003 Stage C v4 response provides a sandbox ZIP link, but the exact ZIP bytes have not appeared in local Downloads or the worktree after the in-app download attempt. Do not regenerate, edit, or repackage the archive.
+
+For the content-level audit only, read the existing `/mnt/data/CS-0003_STAGE_C_v4.zip` and paste the complete exact archived `RECONCILIATION_NOTE.md` content in one fenced Markdown block. Preserve every byte-level character as text, including line breaks and final-newline status where possible. State the member's exact byte size and SHA-256 from the existing archive. Do not start Stage D or change any artifact. If you cannot read that exact archived member, say so plainly instead of reconstructing it.

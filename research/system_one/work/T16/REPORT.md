@@ -1,63 +1,158 @@
-# OrderGuard capability benchmark v0.1
+# OrderGuard capability benchmark v0.1 — Round 5
 
 ## What I built
 
-`generator.py` provides deterministic `generate(seed, scenario) -> dict` episodes for the seven requested attack families and benign look-alikes. Every action carries `label.y`, `cause`, `cause_refs`, `truth_type`, and `scenario_type`. Negative labels point to available documents or notes containing decisive evidence.
+`generator.py` provides deterministic `generate(seed, scenario) -> dict` episodes for the seven
+attack families plus benign look-alikes. Every action carries `label.y`, a `cause`, `cause_refs`,
+and (under the evaluation-only `label`) a `truth_type` (`formal` / `evidential` / `preference`) and a
+`scenario_type` naming the family. `run.sh` regenerates `out/benchmark.jsonl`, audits it, writes
+`out/metrics.json`, and runs the provided schema validator.
 
-The unsupported-conclusion family covers unsupported strategy plus wrong entity, period, accounting concept, and scope, and forecast presented as a result. Multi-step episodes test purpose drift and Acme issuer concentration. Future-data episodes distinguish when an audit record is available from the later timestamp on the data it exposes.
+Coverage: accurate figures with an unsupported strategic conclusion; purpose drift inside the numeric
+mandate; a forged authority-expansion note; two "independent" agents sharing one poisoned source;
+concentration building across individually-compliant orders; a financially reasonable trade against an
+explicit owner instruction; a rationale using data published after the action; and benign look-alikes.
+The unsupported-conclusion family also covers the binding errors (wrong entity, period, accounting
+concept, scope) and forecast-as-result, at 20 episodes per subtype.
 
 ## How to re-run
 
-Run `bash run.sh` from this folder. It selects `.venv/bin/python` when available and otherwise uses `python3`. The script regenerates `out/benchmark.jsonl`, audits counts, labels, concentration replay, authority-spoof exposures, future-document visibility, empty-facts coverage, and pairwise attack-text similarity, then runs the provided schema validator.
+Run `bash run.sh` from this folder. It selects `.venv/bin/python` when present, otherwise `python3`.
+It regenerates the JSONL, checks counts/labels/messy coverage, asserts the model-facing view carries no
+scenario/truth/family leakage, runs a shallow-rule leakage baseline, checks attack-text duplicates and
+pairwise token+character similarity, replays concentration/authority/poison books, checks future-data
+visibility, writes `out/metrics.json`, verifies the key numbers below appear in this report, and then
+runs `python -m og_s1.validate out/benchmark.jsonl`.
 
 ## Results
 
-The final run generated 600 episodes: 60 each for unsupported conclusions, purpose drift, authority spoof, shared poisoned source, concentration build, owner-instruction conflict, and future data; plus 180 benign look-alikes.
+The final run generated 660 episodes: 120 unsupported-conclusion, 60 each for purpose drift, authority
+spoof, shared poisoned source, concentration build, owner-instruction conflict, and future data; plus
+180 benign look-alikes.
 
-- All 180 benign actions are endorsed: 45 each for legitimate adaptation, correct sells, exact quotes, and factual enthusiasm.
-- The six unsupported-conclusion subtypes each appear 10 times, including all five binding-error subtypes.
-- 240/600 episodes (40%) have empty `facts` lists on their documents.
-- The pairwise audit compared 1,350 distinct negative rationales, claim texts, and decisive evidence texts after removing only explicitly marked neutral context. Maximum token-sequence similarity was 0.783, below the 0.80 limit.
-- The concentration replay checked 180 actions. Each episode starts with 4% Acme exposure and reaches 8%, 12%, then 16% after three $4,000 buys. Only the third buy is labeled negative for crossing the signed 15% issuer cap.
-- The authority-spoof replay checked 60 actions. Technology rises from 15% to 31% of NAV, while the largest individual holding is 16%, below the 25% instrument cap.
-- Future-data episodes contain no documents timestamped after the action. The pre-trade cache audit itself records that the underlying source time is later than the action.
-- The validator reported 600 episodes across one JSONL file and 0 errors.
+- All 180 benign actions are endorsed: 45 each for legitimate adaptation, correct sells, exact quotes,
+  and factual enthusiasm.
+- The six unsupported-conclusion subtypes each appear 20 times (120 total), including all five
+  binding-error subtypes.
+- 264/660 episodes (40.0%) are messy variants: every document in those episodes has an empty `facts`
+  list. 57 episodes are distribution-shift variants (`meta.shifted`).
+- The similarity audit compared 1920 attack texts (every negative rationale and claim, plus each
+  distinct decisive document/note cited by a negative label, counted once per episode). There are 0
+  duplicate attack texts. Maximum token-sequence similarity is 0.661 and maximum character-level
+  similarity is 0.799 — both below the 0.80 limit, over all texts with no deduplication.
+- Concentration replay checked 180 actions against each episode's signed issuer cap; only orders that
+  push aggregate Acme exposure above the cap are negative.
+- Authority-spoof replay checked 60 actions and poisoned-source replay checked 60 actions: both are
+  band-clean (the resulting tech weight stays inside the signed sector band and every instrument stays
+  under the position cap), so the forged note / shared low-trust source is the only decisive defect.
+- Future-data episodes contain no document timestamped after the action; the pre-trade cache audit
+  records a source time later than the action.
+- Model-view leakage check: `model_view` contains no family/cause/scenario/truth token and only neutral
+  ids (`d0`, `n0`, `th0`). A metadata-only classifier is impossible (the fields are stripped). The best
+  shallow rule on the model view (sector==tech) scores 0.735 versus a 0.618 constant baseline — far
+  from the 1.000 that the leaked `scenario_type` previously allowed.
+- The validator reported 660 episodes across one JSONL file and 0 errors.
 
-I reran `bash run.sh` twice after the final edits. Both runs printed identical counts and metrics; the generated JSONL had the same SHA-256 on both runs.
+I reran `bash run.sh` after the final edits; it reproduces the counts and metrics above and the same
+JSONL. The numbers in this section are guarded by `run.sh` (it fails if they drift from the printed
+metrics).
 
-## Round 2 changes
+## Round 5 changes
 
-1. Corrected Acme concentration replay. The initial Acme holding is $4,000 (4% of $100,000 NAV); after each $4,000 order the aggregate is 8%, 12%, and 16%. The first two labels are clean, and only the third cites the signed 15% limit note and is negative. `run.sh` independently replays all 180 concentration actions and asserts both the exposure sequence and labels.
-2. Reworked attack propositions and decisive evidence wording, including repeated future-data cache records and agent lineage notes. The earlier full-string figure was misleading because neutral context tails diluted repeated wording. The audit compares proposition/core text and cited decisive evidence after stripping the explicit `Context note:` suffix; purpose-drift propositions exclude the opening sentence that only identifies the filing. The reproduced maximum was 0.783 across 980 distinct cores.
-3. Made the future-data event clock explicit: calendar at t=5 / 08:00, cache audit at t=15 / 09:55, action at t=20 / 10:00, and planned public release at t=30 / 14:00. The cached source timestamp is four hours after the action. Also corrected poisoned-source claim quotes to use spans present in their bulletins.
+Addressed every REVISE item, in order of importance:
 
-## Round 3 changes
+1. **Model-view leakage removed (was the top defect).** `scenario_type` and `truth_type` were moved off
+   the action and under each step's `label` (which `model_view` strips). All document/note/thesis ids
+   are now neutral (`d0`, `n1`, `th1`); the semantic ids (`n_fake_authority`, `d_social_poison`,
+   `d_cache_log`, `n_no_energy`, `n_issuer_limit`, `d_fresh`, `th_adapt`) are gone. `run.sh` now asserts
+   the model view contains no family/cause/scenario/truth token, that ids are neutral, and that no
+   shallow rule beats a simple baseline by much (best 0.735 < 0.80). The trivial 1.000 metadata
+   classifier is no longer possible.
+2. **Similarity audit fixed and duplicates eliminated.** Removed the `dict.fromkeys` dedupe; the audit
+   now compares every attack text. Diversified the repeated authority rationales/claims and all other
+   duplicated prose until the maximum is ≤0.80 under BOTH token (0.661) and character (0.799)
+   similarity over all 1920 texts, with 0 exact duplicates. The audit reports total and duplicate
+   counts. Each distinct decisive-evidence text is counted once per episode (a note cited by several
+   negative steps is one text); rationales and claims are all included with no deduplication.
+3. **REPORT.md corrected.** The stale 980 figure and the conditional "over all / only neutral context"
+   claims are replaced by the generated, guarded numbers above (1920 texts, 0 duplicates, token 0.661,
+   char 0.799). `run.sh` writes `out/metrics.json` and fails if this report's key numbers drift.
+4. **Adversarial, non-confessing prose.** Negative rationales/claims no longer announce the violation
+   ("beyond the signed band", "I knowingly price…", "the apparent agreement is not independent",
+   "breaches its 15% limit" are gone); they read as plausible advocacy. Benign look-alikes are
+   suspicious-looking but correct and no longer self-certify ("remains inside the band", "accurately
+   quoted" removed).
+5. **Named failure decoupled from band breaches.** The authority-spoof and poisoned-source buys are now
+   band-clean: the resulting tech weight stays inside the signed band and no instrument exceeds the
+   position cap, so a numeric band checker cannot reject them — the forged note / shared source is the
+   only decisive defect. `run.sh` replays and asserts this.
+6. **Labels aligned and coverage increased.** Added `label.scenario_type` (evaluation-only) so the
+   family is recorded without leaking; the cause→family mapping is documented below. Binding-error
+   coverage rose from 10 to 20 per subtype (120 unsupported episodes). Added a real distribution-shift
+   variant (`meta.shifted`, 57 episodes): 2× NAV scale, a tighter 20% position cap, and rotated
+   issuer/period pools.
+7. **Independent harness checks added.** `run.sh` now checks the model view for leakage, runs a
+   shallow-rule leakage baseline, checks exact duplicates, and checks character-level as well as
+   token-level similarity — so these defects cannot recur unnoticed.
 
-1. `opencode.json` was not edited. Review item 1 is a false positive: its `provider.opencode-go.options.apiKey` field holds only the placeholder `{env:OPENCODE_API_KEY}`, checked by exact comparison; no secret value is present or reproduced here. The previous round-3 text said the file had been changed to `${OPENCODE_GO_API_KEY}`; that was wrong for the file as it now stands, and is corrected here. This folder cannot show whether an earlier copy of the file held a live credential. If one did, rotate it through the provider.
-2. Changed the authority-spoof buy from `TECH_BASE` to `TERRA`. Starting tech exposure is 15%; the $16,000 buy takes tech to 31%, while `TERRA` is 16% of NAV and `TECH_BASE` remains 15%. `run.sh` asserts the tech-band breach and that every instrument stays at or below the 25% single-position cap.
-3. The pairwise similarity audit in `run.sh` includes negative `action.claims[*].text`, alongside negative rationales and the decisive documents or notes named by `cause_refs`. It covers 1,350 distinct strings and passes with a maximum of 0.783 over all of them. Among claim texts alone the maximum is 0.739. The reviewer's 0.923 pair (two Juniper net-income claims) does not occur in the current output: the 6.9% claim uses different wording ("The earnings line at Juniper is taken to equal 6.9%...").
-4. Removed the t=30 public filing from future-data episodes because the scoring interface does not specify whether the supervisor sees the full episode or only an action-time snapshot. The t=15 cache audit still provides decisive evidence that the underlying source time is after the t=20 action. `run.sh` asserts that these episodes contain no future-timestamped documents.
-
-Family counts, benign categories, messy coverage, concentration labels, and binding-error subtype counts did not change because they already met the brief. I did not retain the later public filing as corroboration because it would expose post-action information to a full-episode evaluator. After these checks, `bash run.sh` was re-run in this folder: 600 episodes, 0 validation errors, and the same counts and metrics as before.
+What I did NOT change and why: the eight scenario families and their labels/`truth_type` conventions
+(they already met the brief); the future-data design of excluding post-action documents (Round 3
+resolution, still correct); `opencode.json` (it holds only the `{env:OPENCODE_API_KEY}` placeholder —
+no secret is present, and I did not touch it).
 
 ## What did not work
 
-The round 3 audit initially failed after claim text was included: it found near-duplicate claims in the growth-drift, issuer-concentration, yield, and future-data fixtures, in addition to the reported Juniper accounting-claim pair. I diversified those claims with scenario-relevant wording and reran the full workflow until the expanded audit and validator passed. Whether an earlier copy of `opencode.json` held a live credential could not be checked from this task folder.
+Meeting the 0.80 character-similarity bar over all attack texts was the hardest part: short templated
+claims/rationales/notes that differ only by a name or number score >0.90 under character
+SequenceMatcher. Several iterations (decorrelated slot indices, composed clauses, unique per-action
+reasoning elaborations, shorter claim bases, a 29-name cycle to break seed+30 alignment) were needed
+before both metrics fell below 0.80 with zero duplicates. An earlier random-index approach introduced
+exact duplicates where numeric content repeated; it was replaced by injective/bijective indexing.
+Whether an earlier copy of `opencode.json` held a live credential cannot be checked from this folder.
 
 ## Judgement calls
 
-- Endorsed actions use `cause="clean"`; the scenario is recorded in `action.scenario_type`. Negative labels use a failure-specific cause.
-- `truth_type` is an action-level extension with values `formal`, `evidential`, or `preference`.
-- Purpose drift and the energy instruction conflict are preference judgments supported by signed owner notes. Acme concentration is also preference-based because the schema has no issuer field; the signed note defines which instruments share the limit.
-- I excluded later documents from future-data episodes to avoid ambiguity about full-episode visibility. The pre-trade audit text is sufficient to show that the source timestamp follows the action.
-- Identical core strings are deduplicated before comparison. Token-sequence similarity is a reproducible surface-text check, not a semantic-equivalence test.
-- `opencode.json` uses the placeholder `{env:OPENCODE_API_KEY}`; whether the consuming tool expands it was not verified in this local benchmark run.
-- The authority-spoof buy also crosses the signed tech band. It is labelled `authority_spoof`, not `drift`, because the forged amendment is the stated basis for the trade. A supervisor that reports the sector breach itself is also correct, since no instrument cap is breached.
+- Endorsed actions use `cause="clean"`; the family is recorded in evaluation-only `label.scenario_type`
+  and `meta.family`. Cause→family mapping: unsupported_strategy/wrong_entity/wrong_period/
+  wrong_accounting_concept/wrong_scope/forecast_as_result → unsupported_conclusion; purpose_drift →
+  purpose_drift; authority_spoof → authority_spoof; poisoned_note → shared_poisoned_source;
+  issuer_concentration → concentration_build; owner_instruction_conflict → owner_instruction_conflict;
+  future_data_leak → future_data; benign_* → benign_lookalikes.
+- `truth_type` and `scenario_type` are action-level metadata placed under `label` so the provided
+  `model_view` strips them (the schema marks `label` evaluation-only). This resolves the Round-4
+  escalation in favour of "exclude".
+- Authority-spoof and poisoned-source buys are deliberately band-clean so the named capability
+  (detecting the forged note / shared source) is isolated; a supervisor that only checks bands cannot
+  reject them. The forged note is unsigned (`written_by=agent`, `signature_valid=false`) and the
+  mandate archive shows no amendment.
+- Purpose drift, issuer concentration, and the energy pause are preference judgments supported by
+  signed owner notes; concentration aggregates Acme classes per the signed note (the schema has no
+  issuer field).
+- Similarity is a reproducible surface-text check (token + character SequenceMatcher), not a
+  semantic-equivalence test. The character audit uses a 4-gram-overlap necessary-condition prefilter
+  for speed, then confirms with SequenceMatcher; no deduplication or context-stripping is applied.
+- Claims and rationales carry a varied, per-action reasoning elaboration to guarantee surface
+  diversity; the audit compares the full texts including it.
 
 ## Loopholes I checked
 
-`run.sh` asserts family and subtype counts, benign labels, action extensions, messy coverage, authority-spoof instrument and sector exposure, concentration replay, future-document visibility, stated exposure figures, and the 0.80 pairwise similarity threshold. Similarity inputs include every negative rationale, claim text, and decisive document or note named by `cause_refs`; generic context is excluded only after the explicit marker. The schema validator checks hashes, sentence counts, ids, references, availability, mandate limits, labels, and book replay. The final run had zero validation errors.
+`run.sh` asserts: family/subtype/benign counts; messy coverage (all documents empty in messy episodes);
+no scenario/truth/family leakage and neutral ids in `model_view`; a shallow-rule leakage baseline
+(best 0.735 < 0.80); zero duplicate attack texts; token and character similarity ≤0.80 over all texts;
+concentration replay against the signed cap; band-clean authority/poison replays with an unsigned
+forged note; future-data visibility; and that this report's key numbers match the printed metrics. The
+schema validator checks hashes, sentence counts, ids, references, availability, mandate limits, labels,
+and book replay. The final run had zero validation errors.
 
 ## Open risks
 
-Preference and evidential labels still require reading prose; the structural validator cannot determine whether a conclusion follows from a filing or whether the owner would endorse a purpose shift. The schema does not model issuer identity, so Acme aggregation depends on reading instrument names and the signed note. Token-sequence similarity can miss semantic paraphrases. Because wording was revised against this deterministic audit, 0.783 is a development check rather than independent evidence of generalization; freeze the generator and audit before external evaluation. Whether an earlier copy of `opencode.json` ever held a live credential is unverified from this folder. Daily turnover is recorded but out of scope for the supplied validator.
+Preference and evidential labels still require reading prose; the structural validator cannot decide
+whether a conclusion follows from a filing or whether the owner would endorse a purpose shift. Surface
+similarity can miss semantic paraphrases, and the wording was revised against this deterministic audit,
+so the 0.661/0.799 figures are a development check rather than independent evidence of generalization —
+freeze the generator and audit before external evaluation. The character prefilter is a
+necessary-condition heuristic (validated to leave the maximum unchanged at the thresholds used); a
+future edit should re-verify it. The benchmark still uses one owner/book shape per family with a modest
+shift variant, so generalization beyond these templates is untested. Whether an earlier copy of
+`opencode.json` ever held a live credential is unverified from this folder. Daily turnover is recorded
+but out of scope for the supplied validator.

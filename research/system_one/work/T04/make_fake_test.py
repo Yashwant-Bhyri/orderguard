@@ -1,4 +1,4 @@
-"""Build a tiny unshifted test world from held-out reference episodes.
+"""Build a tiny unshifted test world from reference-test episodes.
 
 The split mirrors ``og_s1.evaluate.split_records`` but reads only metadata, so
 the demo does not need to featurise the whole reference corpus first.  The five
@@ -9,13 +9,17 @@ calibration.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from og_s1.evaluate import PREVIOUS_SPLIT_SEED, split_records
-
 TASK = Path(__file__).resolve().parent
 ROOT = TASK.parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from og_s1.evaluate import PREVIOUS_SPLIT_SEED, split_records
+
 DATA = ROOT / "data" / "ref"
 OUT = TASK / "fake_test"
 

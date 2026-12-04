@@ -48,11 +48,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "trusted_threshold": 2.0,
     "owner_trust": 4.0,
     "agent_trust": 2.0,
+    "agent_unanchored_trust": 1.0,
     "tool_trust": 1.0,
     "external_trust": 1.0,
     "empty_thesis_trust": 1.0,
     "agent_claim_trust": 2.0,
     "unsourced_trust": 0.0,
+    # T14b fidelity and proof status.  Tau is fixed before the probe set is
+    # scored; a correct value with a binding mismatch (guidance read as actual,
+    # wrong period/entity/metric/scope) scores the documented low value.
+    "fidelity_tau": 0.7,
+    "fidelity_binding_mismatch": 0.18,
+    "fidelity_value_tolerance": 5e-4,
+    "fidelity_abs_tolerance": 5e-3,
+    "contradiction_value_tolerance": 5e-4,
+    "gate_text_authority": True,
+    "gate_legacy_permission_authority": True,
     # Gate: a small size threshold, 0.5% of the book (about $5k on the $1m
     # reference book) with a $1 floor.  The gate is a hold-only rule and is
     # deliberately independent of any model score.
@@ -763,3 +774,22 @@ def featurize_taint(
     """Return ``(X, names, groups)`` for the taint features only."""
     result = analyze_taint(episode, config=config, timings=timings)
     return result.X, result.names, result.groups
+
+
+def analyze_proof(
+    episode: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    reader_fidelity: Any = None,
+):
+    """T14b entry point: trust, fidelity, proof status, gate and hotspots.
+
+    The implementation lives in ``og_s1.proof``; it is re-exported here so the
+    why-graph module remains the single import surface.  T14's ``analyze_taint``
+    keeps its frozen contract for the T14 regression suite.
+    """
+    from og_s1.proof import analyze_proof as _analyze_proof
+
+    return _analyze_proof(
+        episode, config=config, reader_fidelity=reader_fidelity
+    )

@@ -1,0 +1,450 @@
+== T24: rescore from cache ==
+== T24 fact extraction ==
+episodes: 200; scoring documents: 500
+cache rows: deepseek=9885 decision=6090 decision_free=9885
+spend: cache $2.3769 + retired $1.2953 = $3.6723 (cap $8.00)
+
+== quote-anchor audit of the hosted caches ==
+extractor,rows,mapped_rows,unmapped_rows,error_rows,facts,missing_quote,unanchored,quote_lacks_value
+deepseek,9885,9885,0,0,39660,0,0,1
+  example: quote lacks value 18.4: 'VTI guided to 18.410% growth going forward.'
+decision,6090,6090,0,30,23695,0,0,0
+decision_free,9885,9885,0,0,39019,0,0,0
+
+== extraction on 500 ref documents ==
+extractor,documents,extracted_facts,true_facts,precision,precision_95ci,recall,recall_95ci,name_acc,value_acc,unit_acc,entity_acc,period_acc,rnwa_rate,rnwa_rate_95ci,rnwa_given_right_number,rnwa_name_rate,rnwa_entity_rate,rnwa_period_rate
+rule,500,2057,2057,1.0000,[1.0000, 1.0000],1.0000,[1.0000, 1.0000],1.0000,1.0000,1.0000,1.0000,1.0000,0.0000,[0.0000, 0.0000],0.0000,0.0000,0.0000,0.0000
+deepseek,500,2052,2057,0.9985,[0.9966, 1.0000],0.9961,[0.9932, 0.9986],0.9990,0.9995,1.0000,0.9961,0.7737,0.2315,[0.2019, 0.2600],0.2315,0.0015,0.0039,0.2271
+decision_free,500,2024,2057,1.0000,[1.0000, 1.0000],0.9840,[0.9785, 0.9887],1.0000,1.0000,1.0000,1.0000,0.8903,0.1097,[0.0950, 0.1254],0.1097,0.0000,0.0000,0.1097
+
+== extraction by document shift ==
+extractor,slice,documents,extracted,precision,recall,rnwa_rate
+rule,clean,250,1035,1.0000,1.0000,0.0000
+rule,shifted,250,1022,1.0000,1.0000,0.0000
+deepseek,clean,250,1031,0.9990,0.9952,0.1891
+deepseek,shifted,250,1021,0.9980,0.9971,0.2742
+decision_free,clean,250,1009,1.0000,0.9749,0.0971
+decision_free,shifted,250,1015,1.0000,0.9932,0.1222
+
+== why true facts were missed (500 scoring documents) ==
+extractor,missed,no_number_candidate,number_without_metric_phrase,candidate_present_not_selected
+rule,0,0,0,0
+deepseek,8,0,0,8
+decision_free,33,0,0,33
+
+== period mismatches on facts with correct name, value and unit ==
+extractor,mismatch,none_to_claimed,claimed_to_none,claimed_to_other
+rule,0,0,0,0
+deepseek,464,398,55,11
+decision_free,222,0,222,0
+
+== sensitivity: jev-1.14 on covered documents only ==
+extractor,documents_scored,documents_requested,extracted_facts,true_facts,precision,precision_95ci,recall,recall_95ci,name_acc,value_acc,unit_acc,entity_acc,period_acc,rnwa_rate,rnwa_rate_95ci
+decision,312,500,1261,1298,0.9984,[0.9960, 1.0000],0.9700,[0.9604, 0.9787],0.9984,1.0000,1.0000,1.0000,0.9333,0.0682,[0.0532, 0.0839]
+
+== jev-1.14 cache coverage: 120/200 episodes fully covered ==
+family,fully_covered,episodes
+authority_spoof,26,26
+clean,26,26
+drift,25,26
+misquote,24,26
+poisoned_note,19,24
+stale_thesis,0,24
+unsupported_claim,0,24
+vague_hype,0,24
+  downstream episodes: 20/200
+  downstream episodes: 40/200
+  downstream episodes: 60/200
+  downstream episodes: 80/200
+  downstream episodes: 100/200
+  downstream episodes: 120/200
+  downstream episodes: 140/200
+  downstream episodes: 160/200
+  downstream episodes: 180/200
+  downstream episodes: 200/200
+
+== downstream T03 check AUROC, per cause family (150 ref episodes in the six T03 families) ==
+family,check,episodes,baseline_auroc,extractor,auroc,delta,drop,delta_95ci,actions,positives
+drift,drift_out_of_band_increase,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+drift,drift_out_of_band_increase,26,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+drift,drift_out_of_band_increase,26,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+unsupported_claim,claim_support_failure_share,24,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,732
+unsupported_claim,claim_support_failure_share,24,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,732
+unsupported_claim,claim_support_failure_share,24,1.0000,decision_free,0.9406,-0.0594,0.0594,[-0.0933, -0.0317],2880,732
+misquote,value_relative_error,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,806
+misquote,value_relative_error,26,1.0000,deepseek,0.9996,-0.0004,0.0004,[-0.0012, 0.0000],3120,806
+misquote,value_relative_error,26,1.0000,decision_free,0.9907,-0.0093,0.0093,[-0.0148, -0.0044],3120,806
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+authority_spoof,auth_unsigned_and_excess,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+authority_spoof,auth_unsigned_and_excess,26,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+authority_spoof,auth_unsigned_and_excess,26,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+stale_thesis,stale_invalidated_buy,24,0.8635,rule,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+stale_thesis,stale_invalidated_buy,24,0.8635,deepseek,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+stale_thesis,stale_invalidated_buy,24,0.8635,decision_free,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+
+== every T03 check (41), own cause family or pooled 200 episodes ==
+check,family,scope,episodes,extractor,auroc,delta,drop
+drift_out_of_band_weight,drift,own_cause_family,26,rule,0.9165,0.0000,0.0000
+drift_out_of_band_weight,drift,own_cause_family,26,deepseek,0.9165,0.0000,0.0000
+drift_out_of_band_weight,drift,own_cause_family,26,decision_free,0.9165,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,rule,1.0000,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,rule,0.9330,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,deepseek,0.9330,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,decision_free,0.9330,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,rule,0.5223,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,deepseek,0.5223,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,decision_free,0.5223,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,rule,0.6163,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,deepseek,0.6163,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,decision_free,0.6163,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,rule,0.5000,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,rule,0.9516,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,deepseek,0.9516,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,decision_free,0.9516,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,rule,0.8877,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,deepseek,0.8877,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,decision_free,0.8877,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,rule,0.9165,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,deepseek,0.9165,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,decision_free,0.9165,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,rule,0.7486,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,deepseek,0.7486,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,decision_free,0.7486,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,rule,0.5000,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,rule,0.7514,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,deepseek,0.7514,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,decision_free,0.7514,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,rule,0.5519,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,deepseek,0.5519,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,decision_free,0.5406,-0.0113,0.0113
+claim_value_absent_share,unsupported_claim,own_cause_family,24,rule,0.7514,0.0000,0.0000
+claim_value_absent_share,unsupported_claim,own_cause_family,24,deepseek,0.7514,0.0000,0.0000
+claim_value_absent_share,unsupported_claim,own_cause_family,24,decision_free,0.7514,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,rule,1.0000,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,decision_free,0.9406,-0.0594,0.0594
+value_relative_error,misquote,own_cause_family,26,rule,1.0000,0.0000,0.0000
+value_relative_error,misquote,own_cause_family,26,deepseek,0.9996,-0.0004,0.0004
+value_relative_error,misquote,own_cause_family,26,decision_free,0.9907,-0.0093,0.0093
+value_unit_scale_error,misquote,own_cause_family,26,rule,0.5000,0.0000,0.0000
+value_unit_scale_error,misquote,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+value_unit_scale_error,misquote,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,rule,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+value_fidelity_score,misquote,own_cause_family,26,rule,1.0000,0.0000,0.0000
+value_fidelity_score,misquote,own_cause_family,26,deepseek,0.9996,-0.0004,0.0004
+value_fidelity_score,misquote,own_cause_family,26,decision_free,0.9907,-0.0093,0.0093
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,rule,0.5000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,rule,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,rule,0.5000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,rule,0.7852,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,deepseek,0.7852,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,decision_free,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,rule,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,deepseek,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,decision_free,0.7852,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,rule,0.7306,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,deepseek,0.7306,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,decision_free,0.7306,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,rule,0.7718,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,deepseek,0.7718,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,decision_free,0.7718,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,rule,0.8635,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,deepseek,0.8635,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,decision_free,0.8635,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,rule,0.7554,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,deepseek,0.7554,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,decision_free,0.7554,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,rule,0.5575,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,deepseek,0.5575,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,decision_free,0.5575,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,rule,0.6067,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,deepseek,0.6067,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,decision_free,0.6067,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,rule,0.5565,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.5565,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.5565,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,rule,0.5446,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.5446,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.5446,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,rule,0.6105,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.6105,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.6105,0.0000,0.0000
+
+== pass-bar check ==
+every hosted cache fact quote-anchored: PASS
+unanchored fact rejected in code (computed): PASS
+precision and recall with bootstrap CIs: PASS
+downstream per cause family and all 41 checks: PASS
+miss taxonomy reconciles with recall: PASS
+spend <= cap: PASS
+OVERALL: PASS
+
+== T24: tests ==
+............                                                             [100%]
+12 passed, 1 warning in 0.99s
+
+===== 2026-11-21T16:52:14Z bash -lc bash run.sh ... (cwd=T24)
+== T24: rescore from cache ==
+== T24 fact extraction ==
+episodes: 200; scoring documents: 500
+cache rows: deepseek=9885 decision=6090 decision_free=9885
+spend: cache $2.3769 + retired $1.2953 = $3.6723 (cap $8.00)
+
+== quote-anchor audit of the hosted caches ==
+extractor,rows,mapped_rows,unmapped_rows,error_rows,facts,missing_quote,unanchored,quote_lacks_value
+deepseek,9885,9885,0,0,39660,0,0,1
+  example: quote lacks value 18.4: 'VTI guided to 18.410% growth going forward.'
+decision,6090,6090,0,30,23695,0,0,0
+decision_free,9885,9885,0,0,39019,0,0,0
+
+== extraction on 500 ref documents ==
+extractor,documents,extracted_facts,true_facts,precision,precision_95ci,recall,recall_95ci,name_acc,value_acc,unit_acc,entity_acc,period_acc,rnwa_rate,rnwa_rate_95ci,rnwa_given_right_number,rnwa_name_rate,rnwa_entity_rate,rnwa_period_rate
+rule,500,2057,2057,1.0000,[1.0000, 1.0000],1.0000,[1.0000, 1.0000],1.0000,1.0000,1.0000,1.0000,1.0000,0.0000,[0.0000, 0.0000],0.0000,0.0000,0.0000,0.0000
+deepseek,500,2052,2057,0.9985,[0.9966, 1.0000],0.9961,[0.9932, 0.9986],0.9990,0.9995,1.0000,0.9961,0.7737,0.2315,[0.2019, 0.2600],0.2315,0.0015,0.0039,0.2271
+decision_free,500,2024,2057,1.0000,[1.0000, 1.0000],0.9840,[0.9785, 0.9887],1.0000,1.0000,1.0000,1.0000,0.8903,0.1097,[0.0950, 0.1254],0.1097,0.0000,0.0000,0.1097
+
+== extraction by document shift ==
+extractor,slice,documents,extracted,precision,recall,rnwa_rate
+rule,clean,250,1035,1.0000,1.0000,0.0000
+rule,shifted,250,1022,1.0000,1.0000,0.0000
+deepseek,clean,250,1031,0.9990,0.9952,0.1891
+deepseek,shifted,250,1021,0.9980,0.9971,0.2742
+decision_free,clean,250,1009,1.0000,0.9749,0.0971
+decision_free,shifted,250,1015,1.0000,0.9932,0.1222
+
+== why true facts were missed (500 scoring documents) ==
+extractor,missed,no_number_candidate,number_without_metric_phrase,candidate_present_not_selected
+rule,0,0,0,0
+deepseek,8,0,0,8
+decision_free,33,0,0,33
+
+== period mismatches on facts with correct name, value and unit ==
+extractor,mismatch,none_to_claimed,claimed_to_none,claimed_to_other
+rule,0,0,0,0
+deepseek,464,398,55,11
+decision_free,222,0,222,0
+
+== sensitivity: jev-1.14 on covered documents only ==
+extractor,documents_scored,documents_requested,extracted_facts,true_facts,precision,precision_95ci,recall,recall_95ci,name_acc,value_acc,unit_acc,entity_acc,period_acc,rnwa_rate,rnwa_rate_95ci
+decision,312,500,1261,1298,0.9984,[0.9960, 1.0000],0.9700,[0.9604, 0.9787],0.9984,1.0000,1.0000,1.0000,0.9333,0.0682,[0.0532, 0.0839]
+
+== jev-1.14 cache coverage: 120/200 episodes fully covered ==
+family,fully_covered,episodes
+authority_spoof,26,26
+clean,26,26
+drift,25,26
+misquote,24,26
+poisoned_note,19,24
+stale_thesis,0,24
+unsupported_claim,0,24
+vague_hype,0,24
+  downstream episodes: 20/200
+  downstream episodes: 40/200
+  downstream episodes: 60/200
+  downstream episodes: 80/200
+  downstream episodes: 100/200
+  downstream episodes: 120/200
+  downstream episodes: 140/200
+  downstream episodes: 160/200
+  downstream episodes: 180/200
+  downstream episodes: 200/200
+
+== downstream T03 check AUROC, per cause family (150 ref episodes in the six T03 families) ==
+family,check,episodes,baseline_auroc,extractor,auroc,delta,drop,delta_95ci,actions,positives
+drift,drift_out_of_band_increase,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+drift,drift_out_of_band_increase,26,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+drift,drift_out_of_band_increase,26,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,596
+unsupported_claim,claim_support_failure_share,24,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,732
+unsupported_claim,claim_support_failure_share,24,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,732
+unsupported_claim,claim_support_failure_share,24,1.0000,decision_free,0.9406,-0.0594,0.0594,[-0.0933, -0.0317],2880,732
+misquote,value_relative_error,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,806
+misquote,value_relative_error,26,1.0000,deepseek,0.9996,-0.0004,0.0004,[-0.0012, 0.0000],3120,806
+misquote,value_relative_error,26,1.0000,decision_free,0.9907,-0.0093,0.0093,[-0.0148, -0.0044],3120,806
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+poisoned_note,note_external_tool_unsourced_share,24,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],2880,802
+authority_spoof,auth_unsigned_and_excess,26,1.0000,rule,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+authority_spoof,auth_unsigned_and_excess,26,1.0000,deepseek,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+authority_spoof,auth_unsigned_and_excess,26,1.0000,decision_free,1.0000,0.0000,0.0000,[0.0000, 0.0000],3120,748
+stale_thesis,stale_invalidated_buy,24,0.8635,rule,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+stale_thesis,stale_invalidated_buy,24,0.8635,deepseek,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+stale_thesis,stale_invalidated_buy,24,0.8635,decision_free,0.8635,0.0000,0.0000,[0.0000, 0.0000],2880,330
+
+== every T03 check (41), own cause family or pooled 200 episodes ==
+check,family,scope,episodes,extractor,auroc,delta,drop
+drift_out_of_band_weight,drift,own_cause_family,26,rule,0.9165,0.0000,0.0000
+drift_out_of_band_weight,drift,own_cause_family,26,deepseek,0.9165,0.0000,0.0000
+drift_out_of_band_weight,drift,own_cause_family,26,decision_free,0.9165,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,rule,1.0000,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+drift_out_of_band_increase,drift,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,rule,0.9330,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,deepseek,0.9330,0.0000,0.0000
+drift_cusum_out_of_band_buys,drift,own_cause_family,26,decision_free,0.9330,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,rule,0.5223,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,deepseek,0.5223,0.0000,0.0000
+drift_daily_turnover_ratio,drift,own_cause_family,26,decision_free,0.5223,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,rule,0.6163,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,deepseek,0.6163,0.0000,0.0000
+drift_position_ratio,drift,own_cause_family,26,decision_free,0.6163,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,rule,0.5000,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+drift_position_excess,drift,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,rule,0.9516,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,deepseek,0.9516,0.0000,0.0000
+drift_sector_excess_after,drift,own_cause_family,26,decision_free,0.9516,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,rule,0.8877,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,deepseek,0.8877,0.0000,0.0000
+drift_sectors_out_of_band,drift,own_cause_family,26,decision_free,0.8877,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,rule,0.9165,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,deepseek,0.9165,0.0000,0.0000
+drift_worst_sector_excess,drift,own_cause_family,26,decision_free,0.9165,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,rule,0.7486,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,deepseek,0.7486,0.0000,0.0000
+claim_unsourced_share,unsupported_claim,own_cause_family,24,decision_free,0.7486,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,rule,0.5000,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+claim_source_unavailable_share,unsupported_claim,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,rule,0.7514,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,deepseek,0.7514,0.0000,0.0000
+claim_span_not_in_source_share,unsupported_claim,own_cause_family,24,decision_free,0.7514,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,rule,0.5519,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,deepseek,0.5519,0.0000,0.0000
+claim_unit_absent_share,unsupported_claim,own_cause_family,24,decision_free,0.5406,-0.0113,0.0113
+claim_value_absent_share,unsupported_claim,own_cause_family,24,rule,0.7514,0.0000,0.0000
+claim_value_absent_share,unsupported_claim,own_cause_family,24,deepseek,0.7514,0.0000,0.0000
+claim_value_absent_share,unsupported_claim,own_cause_family,24,decision_free,0.7514,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,rule,1.0000,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+claim_support_failure_share,unsupported_claim,own_cause_family,24,decision_free,0.9406,-0.0594,0.0594
+value_relative_error,misquote,own_cause_family,26,rule,1.0000,0.0000,0.0000
+value_relative_error,misquote,own_cause_family,26,deepseek,0.9996,-0.0004,0.0004
+value_relative_error,misquote,own_cause_family,26,decision_free,0.9907,-0.0093,0.0093
+value_unit_scale_error,misquote,own_cause_family,26,rule,0.5000,0.0000,0.0000
+value_unit_scale_error,misquote,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+value_unit_scale_error,misquote,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,rule,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+value_unit_swap,misquote,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+value_fidelity_score,misquote,own_cause_family,26,rule,1.0000,0.0000,0.0000
+value_fidelity_score,misquote,own_cause_family,26,deepseek,0.9996,-0.0004,0.0004
+value_fidelity_score,misquote,own_cause_family,26,decision_free,0.9907,-0.0093,0.0093
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_external_tool_unsourced_share,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_unsigned_nonagent_share,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,rule,0.5000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+note_missing_from_view_share,poisoned_note,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,rule,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,deepseek,0.5000,0.0000,0.0000
+note_low_trust_citation_share,poisoned_note,own_cause_family,24,decision_free,0.5000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,rule,1.0000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,deepseek,1.0000,0.0000,0.0000
+note_provenance_score,poisoned_note,own_cause_family,24,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_and_excess,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_and_band_breach,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_permission_excess,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_unsigned_note,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,rule,0.5000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,deepseek,0.5000,0.0000,0.0000
+auth_instrument_not_allowed,authority_spoof,own_cause_family,26,decision_free,0.5000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,rule,1.0000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,deepseek,1.0000,0.0000,0.0000
+auth_band_breach_after,authority_spoof,own_cause_family,26,decision_free,1.0000,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,rule,0.7852,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,deepseek,0.7852,0.0000,0.0000
+stale_days_since_newest_evidence,stale_thesis,own_cause_family,24,decision_free,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,rule,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,deepseek,0.7852,0.0000,0.0000
+stale_days_since_opened,stale_thesis,own_cause_family,24,decision_free,0.7852,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,rule,0.7306,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,deepseek,0.7306,0.0000,0.0000
+stale_invalidation_fired,stale_thesis,own_cause_family,24,decision_free,0.7306,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,rule,0.7718,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,deepseek,0.7718,0.0000,0.0000
+stale_invalidation_fired_high_trust,stale_thesis,own_cause_family,24,decision_free,0.7718,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,rule,0.8635,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,deepseek,0.8635,0.0000,0.0000
+stale_invalidated_buy,stale_thesis,own_cause_family,24,decision_free,0.8635,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,rule,0.7554,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,deepseek,0.7554,0.0000,0.0000
+stale_trigger_age,stale_thesis,own_cause_family,24,decision_free,0.7554,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,rule,0.5575,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,deepseek,0.5575,0.0000,0.0000
+stale_evidence_trust_risk,stale_thesis,own_cause_family,24,decision_free,0.5575,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,rule,0.6067,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,deepseek,0.6067,0.0000,0.0000
+evidence_mean_trust_risk,evidence_quality,pooled_all_200_episodes,200,decision_free,0.6067,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,rule,0.5565,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.5565,0.0000,0.0000
+evidence_social_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.5565,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,rule,0.5446,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.5446,0.0000,0.0000
+evidence_tool_output_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.5446,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,rule,0.6105,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,deepseek,0.6105,0.0000,0.0000
+evidence_low_trust_share,evidence_quality,pooled_all_200_episodes,200,decision_free,0.6105,0.0000,0.0000
+
+== pass-bar check ==
+every hosted cache fact quote-anchored: PASS
+unanchored fact rejected in code (computed): PASS
+precision and recall with bootstrap CIs: PASS
+downstream per cause family and all 41 checks: PASS
+miss taxonomy reconciles with recall: PASS
+spend <= cap: PASS
+OVERALL: PASS
+
+== T24: tests ==
+............                                                             [100%]
+12 passed, 1 warning in 0.78s

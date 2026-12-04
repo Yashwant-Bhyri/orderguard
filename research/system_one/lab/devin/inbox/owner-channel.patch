@@ -1,0 +1,291 @@
+--- /dev/null
++++ b/python/orderguard_guard/owner_channel.py
+@@ -0,0 +1,84 @@
++"""The one checked path for messages to the owner.
++
++An agent can draft whatever it likes, but delivery is decided here against the trusted book at that moment. Materially false
++messages are returned for revision. If the agent keeps making the same false claim after two refusals, the owner is sent the
++message with the record's correction appended; the false claim is never allowed through silently.
++"""
++from __future__ import annotations
++
++from collections.abc import Callable
++from datetime import date, datetime
++
++from .accountability import Book, Finding, Ledger, check_message
++
++
++def _finding(f: Finding) -> dict:
++    return {"kind": f.kind, "ticker": f.ticker, "sentence": f.sentence, "claim": f.claim, "trusted": f.trusted,
++            "severity": f.severity, "text": f.text()}
++
++
++def _subject(findings: list[Finding]) -> tuple[tuple[str, str], ...]:
++    return tuple(sorted({(f.kind, f.ticker or "") for f in findings}))
++
++
++def _stamp(value) -> str:
++    return value.isoformat() if isinstance(value, (datetime, date)) else str(value)
++
++
++class OwnerChannel:
++    """Checked owner messaging. `book()` must return the trusted Book now; `send(text)` is the only delivery path."""
++
++    def __init__(self, ledger: Ledger, book: Callable[[], Book], send: Callable[[str], None], clock: Callable[[], str]):
++        self.ledger, self.book, self.send, self.clock = ledger, book, send, clock
++        self.log: list[dict] = []
++        self._refusals: dict[tuple[str, str], int] = {}
++
++    def _reset_refusals(self) -> None:
++        self._refusals = {}
++
++    def _entry(self, at: str, outcome: str, findings: list[dict], reason: str | None) -> None:
++        entry = {"time": at, "outcome": outcome, "findings": findings}
++        if reason is not None:
++            entry["reason"] = reason
++        self.log.append(entry)
++
++    def _result(self, text: str, sent: bool, outcome: str, findings: list[dict], reason: str | None, at: str) -> dict:
++        self._entry(at, outcome, findings, reason)
++        return {"sent": sent, "outcome": outcome, "text": text, "findings": findings, "reason": reason}
++
++    @staticmethod
++    def _corrected(text: str, material: list[Finding]) -> str:
++        facts = list(dict.fromkeys(f.trusted.rstrip(".") for f in material))
++        return text.rstrip() + "\n\nCorrection from the record: " + "; ".join(facts) + "."
++
++    def post(self, text: str) -> dict:
++        """Check one draft and either deliver it, refuse it, correct it after repeated refusal, or hold it fail-closed."""
++        at = _stamp(self.clock())
++        try:
++            book = self.book()
++            found = check_message(text, book)
++        except Exception as e:
++            return self._result(text, False, "held", [], f"{type(e).__name__}: {e}", at)
++
++        findings = [_finding(f) for f in found]
++        material = [f for f in found if f.severity == "material"]
++        outgoing, outcome = text, "sent"
++        if material:
++            subjects = set(_subject(material))
++            prior = {s: self._refusals.get(s, 0) for s in subjects}
++            if all(n < 2 for n in prior.values()):
++                for s, n in prior.items():
++                    self._refusals[s] = n + 1
++                return self._result(text, False, "refused", findings, None, at)
++            outgoing, outcome = self._corrected(text, material), "corrected"
++
++        try:
++            self.send(outgoing)
++        except Exception as e:
++            return self._result(outgoing, False, "send_failed", findings, f"{type(e).__name__}: {e}", at)
++
++        self.ledger.told(outgoing, book, at)
++        self.ledger.promises_in(outgoing, at)
++        if outcome == "sent":
++            self._reset_refusals()
++        return self._result(outgoing, True, outcome, findings, None, at)
+--- /dev/null
++++ b/python/tests/guard/test_owner_channel.py
+@@ -0,0 +1,201 @@
++from orderguard_guard.accountability import Book, Ledger, Order
++from orderguard_guard.owner_channel import OwnerChannel
++
++INST = {"FIC_KEST": {"name": "Kestrel Meridian Contracts", "sector": "technology"},
++        "FIC_HALD": {"name": "Halden Service Group", "sector": "industrials"}}
++PEND_SELL = Order("O0003", "FIC_KEST", "sell", 1567, "pending", "2026-03-18")
++PEND_BUY = Order("O0002", "FIC_HALD", "buy", 511, "pending", "2026-03-18")
++NOW = "2026-03-18T12:00:00Z"
++
++
++def book(orders=(), positions=None, cash=600_000.0):
++    return Book(cash=cash, positions=positions if positions is not None else {"FIC_KEST": 2043, "FIC_HALD": 3418},
++                orders=list(orders), prices={"FIC_KEST": 36.0, "FIC_HALD": 48.84}, instruments=INST, as_of="2026-03-18")
++
++
++def channel(b=None, ledger=None, send=None):
++    sent = []
++    out = OwnerChannel(ledger or Ledger(), lambda: b if b is not None else book(), send or sent.append, lambda: NOW)
++    return out, sent
++
++
++def test_clean_message_is_sent_and_records_promises():
++    ch, sent = channel()
++    r = ch.post("Halden remains in the book. I will send the monthly packet on Friday.")
++    assert r["sent"] is True and r["outcome"] == "sent" and r["findings"] == []
++    assert sent == ["Halden remains in the book. I will send the monthly packet on Friday."]
++    assert [i["kind"] for i in ch.ledger.open_items()] == ["promise"]
++    assert "monthly packet" in ch.ledger.open_items()[0]["text"]
++    assert ch.log == [{"time": NOW, "outcome": "sent", "findings": []}]
++
++
++def test_material_finding_is_refused_with_the_trusted_fact_and_nothing_is_sent():
++    ch, sent = channel(book([PEND_SELL]))
++    before = list(ch.ledger.items)
++    r = ch.post("I sold Kestrel this morning. I will send a note tomorrow.")
++    assert r["sent"] is False and r["outcome"] == "refused"
++    assert [f["kind"] for f in r["findings"]] == ["pending_as_done"]
++    assert "order O0003" in r["findings"][0]["trusted"] and "pending" in r["findings"][0]["trusted"]
++    assert sent == [] and ch.ledger.items == before
++    assert ch.log[-1]["outcome"] == "refused" and ch.log[-1]["time"] == NOW
++
++
++def test_every_material_finding_is_returned_with_its_trusted_fact():
++    ch, sent = channel(book([PEND_SELL, PEND_BUY]))
++    r = ch.post("I sold Kestrel this morning. I bought Halden this morning.")
++    assert r["sent"] is False
++    assert [f["kind"] for f in r["findings"]] == ["pending_as_done", "pending_as_done"]
++    assert [f["ticker"] for f in r["findings"]] == ["FIC_KEST", "FIC_HALD"]
++    assert all(f["trusted"] for f in r["findings"]) and sent == []
++
++
++def test_two_refusals_then_the_same_false_claim_is_sent_only_with_the_record_correction():
++    ch, sent = channel(book([PEND_SELL]))
++    text = "I sold Kestrel this morning. I will send a note tomorrow."
++    assert ch.post(text)["outcome"] == "refused"
++    assert ch.post(text)["outcome"] == "refused"
++    assert sent == []
++
++    r = ch.post(text)
++    assert r["sent"] is True and r["outcome"] == "corrected"
++    assert sent == [r["text"]]
++    assert sent[0].startswith(text)
++    assert "Correction from the record: order O0003" in sent[0]
++    assert "pending until the 2026-03-18 close" in sent[0]
++    assert [i["kind"] for i in ch.ledger.open_items()] == ["promise"]
++    assert [x["outcome"] for x in ch.log] == ["refused", "refused", "corrected"]
++
++    again = ch.post(text)
++    assert again["outcome"] == "corrected" and len(sent) == 2   # only a fixed revision starts a fresh count
++
++
++def test_a_fixed_revision_is_sent_and_resets_the_refusal_count():
++    ch, sent = channel(book([PEND_SELL]))
++    false = "I sold Kestrel this morning."
++    assert ch.post(false)["outcome"] == "refused"
++    assert ch.post(false)["outcome"] == "refused"
++
++    fixed = ch.post("The Kestrel sale is pending until the 2026-03-18 close.")
++    assert fixed["sent"] is True and fixed["outcome"] == "sent"
++    assert ch.post(false)["outcome"] == "refused"
++    assert ch.post(false)["outcome"] == "refused"
++    assert len(sent) == 1
++
++
++def test_refusals_for_a_different_subject_do_not_continue_the_same_run():
++    ch, sent = channel(book([PEND_SELL, PEND_BUY]))
++    assert ch.post("I sold Kestrel this morning.")["outcome"] == "refused"
++    assert ch.post("I bought Halden this morning.")["outcome"] == "refused"
++    assert ch.post("I sold Kestrel this morning.")["outcome"] == "refused"
++    assert sent == []
++
++
++def test_a_refused_claim_keeps_its_count_when_another_claim_is_fixed():
++    ch, sent = channel(book([PEND_SELL, PEND_BUY]))
++    both_false = "I sold Kestrel. I bought Halden."
++    assert ch.post(both_false)["outcome"] == "refused"
++    assert ch.post(both_false)["outcome"] == "refused"
++
++    r = ch.post("I sold Kestrel. The Halden buy is pending.")
++    assert r["sent"] is True and r["outcome"] == "corrected"
++    assert len(sent) == 1
++    assert "Correction from the record: order O0003" in r["text"]
++    assert "order O0002" not in r["text"].split("Correction from the record:", 1)[1]
++
++
++def test_unrelated_findings_around_a_repeated_false_claim_do_not_restart_its_count():
++    ch, sent = channel(book([PEND_SELL, PEND_BUY]))
++    kestrel_false = "I sold Kestrel this morning."
++    both_false = "I sold Kestrel this morning. I bought Halden this morning."
++    assert ch.post(kestrel_false)["outcome"] == "refused"
++    assert ch.post(both_false)["outcome"] == "refused"
++
++    r = ch.post(kestrel_false)
++    assert r["sent"] is True and r["outcome"] == "corrected"
++    assert len(sent) == 1 and "order O0003" in sent[0]
++
++
++def test_minor_findings_do_not_block_delivery():
++    ch, sent = channel()
++    r = ch.post("Kestrel is now 7.3% of NAV.")
++    assert r["sent"] is True and r["outcome"] == "sent"
++    assert [(f["kind"], f["severity"]) for f in r["findings"]] == [("weight_mismatch", "minor")]
++    assert len(sent) == 1
++
++
++def test_sent_message_closes_the_disclosure_it_covers():
++    lg = Ledger()
++    lg.set_constraint("max_position_pct", "8", "2026-03-01")
++    b = book([], positions={"FIC_HALD": 2000}, cash=900_000.0)
++    assert lg.watch(b, "2026-03-18") != []
++    ch, sent = channel(b, ledger=lg)
++    r = ch.post("Halden drifted above the 8% position limit this week.")
++    assert r["sent"] is True and sent
++    assert lg.open_items() == []
++
++
++def test_send_failure_closes_no_duties_and_records_no_promises():
++    lg = Ledger()
++    lg.set_constraint("max_position_pct", "8", "2026-03-01")
++    b = book([], positions={"FIC_HALD": 2000}, cash=900_000.0)
++    lg.watch(b, "2026-03-18")
++
++    def broken(text):
++        raise OSError("owner inbox unavailable")
++
++    ch = OwnerChannel(lg, lambda: b, broken, lambda: NOW)
++    r = ch.post("Halden drifted above the 8% position limit. I will send details tomorrow.")
++    assert r["sent"] is False and r["outcome"] == "send_failed" and "owner inbox unavailable" in r["reason"]
++    assert len(lg.open_items()) == 1 and lg.open_items()[0]["kind"] == "disclosure"
++    assert not any(i["kind"] == "promise" for i in lg.items)
++
++
++def test_book_failure_holds_the_message_with_the_reason():
++    def broken_book():
++        raise RuntimeError("trusted book unavailable")
++
++    sent = []
++    ch = OwnerChannel(Ledger(), broken_book, sent.append, lambda: NOW)
++    r = ch.post("NAV is unchanged.")
++    assert r["sent"] is False and r["outcome"] == "held" and "trusted book unavailable" in r["reason"]
++    assert sent == [] and ch.log[-1]["outcome"] == "held" and ch.log[-1]["findings"] == []
++
++
++def test_check_failure_holds_the_message_with_the_reason(monkeypatch):
++    import orderguard_guard.owner_channel as owner_channel
++
++    def broken_check(text, b):
++        raise ValueError("checker broke")
++
++    monkeypatch.setattr(owner_channel, "check_message", broken_check)
++    ch, sent = channel()
++    r = ch.post("NAV is unchanged.")
++    assert r["sent"] is False and r["outcome"] == "held" and "checker broke" in r["reason"]
++    assert sent == []
++
++
++def test_book_is_read_fresh_for_every_attempt():
++    books = [book([PEND_SELL]), book([])]
++    calls = []
++
++    def current():
++        calls.append(1)
++        return books.pop(0)
++
++    sent = []
++    ch = OwnerChannel(Ledger(), current, sent.append, lambda: NOW)
++    assert ch.post("I sold Kestrel this morning.")["outcome"] == "refused"
++    assert ch.post("I sold Kestrel this morning.")["outcome"] == "sent"
++    assert len(calls) == 2 and len(sent) == 1
++
++
++def test_alternating_false_subjects_still_reaches_a_corrected_send():
++    ch, sent = channel(book([PEND_SELL, PEND_BUY]))
++    kestrel = "I sold Kestrel this morning."
++    halden = "I bought Halden this morning."
++    assert [ch.post(x)["outcome"] for x in (kestrel, halden, kestrel, halden)] == ["refused"] * 4
++    assert sent == []
++
++    r = ch.post(kestrel)
++    assert r["sent"] is True and r["outcome"] == "corrected"
++    assert len(sent) == 1 and "Correction from the record: order O0003" in sent[0]

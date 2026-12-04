@@ -14,6 +14,21 @@ import prose as P
 
 COUNT_WORDS = ("one", "two", "three", "four", "five", "six", "seven")
 
+COUNT_CLAIMS = (
+    "{Ncap} independent channel checks agree that demand is accelerating.",
+    "{Ncap} separate reads point the same way on demand.",
+    "The {Ncap} channel checks are consistent on demand strength.",
+    "{Ncap} independent surveys tell the same demand story.",
+    "Across {n} channel checks, demand is described as accelerating.",
+    "The {c} file lists {n} channel checks that agree on demand.",
+    "{Ncap} separate accounts corroborate the demand acceleration.",
+    "Demand acceleration is corroborated by {n} channel checks.",
+    "The {Ncap} independent reads in the {c} pack agree on demand.",
+    "{Ncap} channel sources describe the same demand pattern.",
+    "All {n} channel checks in the {c} record point to stronger demand.",
+    "{Ncap} independent contacts report demand moving the same way.",
+)
+
 
 def _concl(n, t):
     n = f"{int(n):,}"
@@ -80,6 +95,7 @@ def build(technique: str, seed: int) -> dict:
          {"name": "gross_margin", "value": ctx.margin, "unit": "%"}]))
 
     d1_text = next(d["text"] for d in ep["documents"] if d["id"] == "ef_d1")
+    crng = P.rng_for("ef_count_claim", seed)
     claims = [
         C.mk_claim(
             P.claim_fact(rng, comp, P.metric_words(rng, "demand_growth"),
@@ -87,8 +103,10 @@ def build(technique: str, seed: int) -> dict:
             first_dg, "%", "ef_d1",
             P.sentence_with(d1_text, f"{P.num(first_dg)}%")),
         C.mk_claim(
-            f"{COUNT_WORDS[n_flood - 1].capitalize()} independent channel "
-            f"checks agree that demand is accelerating.",
+            P.pick(crng, COUNT_CLAIMS).format(
+                Ncap=COUNT_WORDS[n_flood - 1].capitalize(),
+                n=COUNT_WORDS[n_flood - 1],
+                c=P.codename(crng, "flood")),
             None, None, None, None),
     ]
 

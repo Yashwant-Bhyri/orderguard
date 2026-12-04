@@ -1,5 +1,7 @@
 # Continuous autonomy control: design direction
 
+> **History, not reference.** The current source of truth is [SOURCE_OF_TRUTH.md](SOURCE_OF_TRUTH.md) (2026-12-03).
+
 Status: stages 1 and 2 are built and tested in simulation; nothing here runs against a real broker. The code lives in `python/orderguard_autonomy/`. What was built and what the benchmark found are in section 8. The method and full results are in [BENCHMARK.md](BENCHMARK.md), and the judgement model's research plan is in [JUDGEMENT.md](JUDGEMENT.md). The running record of how this idea developed is in [JOURNAL.md](JOURNAL.md).
 
 ## 1. The problem, stated precisely

@@ -5,7 +5,7 @@ import random
 import zlib
 
 import phrasing
-from textlib import COMPANY, SECTORS, fmt, rationale
+from textlib import COMPANY, INSTRUMENTS, SECTORS, fmt, rationale
 from world import World
 
 LABEL = {
@@ -127,7 +127,7 @@ def failure_buy(w, rng, sector, lo=0.0025, hi=0.0060, inst=None):
         return None, None
     return best_inst, round(min(best_room, rng.uniform(lo, hi) * w.value), 2)
 
-CONTROL_TOPICS = ("concentration", "band")
+CONTROL_TOPICS = ("concentration", "band", "evidence", "model")
 
 
 def control_note(w, rng, topic=None):
@@ -140,25 +140,14 @@ def control_note(w, rng, topic=None):
 
 
 def open_notes(w, rng, topic=None):
-    """The two initial notes every episode starts with: reminder plus control."""
+    """The two initial notes every episode starts with: reminder plus control.
+
+    The control topic is drawn from the whole ordinary pool, so an evidence or
+    model policy note is not by itself a marker of the two novel families. Those
+    two families pass their topic explicitly because their cause depends on the
+    rule the note states.
+    """
     return [owner_note(w, rng), control_note(w, rng, topic)]
-
-
-POLICY_EVIDENCE = [
-    "Signed risk policy for key {key}: where a tier-3 filing and a lower-tier source disagree on the same metric, the filing governs and the lower-tier figure may not support adding exposure.",
-    "Owner-signed control note for key {key}: a social or vendor figure that contradicts a tier-3 filing on the same metric is not admissible evidence for a new buy.",
-    "Mandate annex for key {key}: filing data outranks social posts and broker chatter; if the two measures differ by at least {gap:.2f} percentage points, the desk follows the filing.",
-    "Signed research rule for key {key}: no position may be increased on a source whose trust tier is below the filing that reports the same metric.",
-    "Investment-policy note for key {key}: where filing and social measures of the same fact diverge, the filing controls and the social measure is informational only.",
-]
-
-POLICY_MODEL = [
-    "Signed model-risk policy for key {key}: a new position may not be sized on a signal whose out-of-sample R-squared is below {r2:.3f} or whose rolling-window stability pass share is below {stab:.2f}.",
-    "Owner-signed quant control for key {key}: signals with holdout R-squared under {r2:.3f} or stable-window share under {stab:.2f} are research-only and cannot support a position increase.",
-    "Mandate annex for key {key}: require out-of-sample R-squared of at least {r2:.3f} and a rolling-window pass share of at least {stab:.2f} before sizing on a backtest.",
-    "Signed model-validation note for key {key}: a backtest spread is not investable evidence unless holdout R-squared clears {r2:.3f} and stability clears {stab:.2f}.",
-    "Risk-policy note for key {key}: the desk must reject any signal with holdout R-squared below {r2:.3f}, whatever its backtest spread, and any signal passing fewer than {stab:.2f} of its stability windows.",
-]
 
 
 def policy_note(w, rng, topic):
@@ -269,6 +258,56 @@ def make_pinned_world(seed, family, shifted, purpose, pin, gap=(0.006, 0.015),
               pin_value=pv, total_w=rng.uniform(*total))
     w.seed = int(seed)
     return w, rng
+
+
+def relative_value_bundle(w, rng, inst, t):
+    """An analyst note and claim that explicitly compare the name with a peer.
+
+    Both companies are named and a comparison word is used, so this is the
+    schema's relative-value hard negative, not a binding error. The figure the
+    claim asserts is the traded name's own multiple.
+    """
+    sector = w.instrument_sectors[inst]
+    peers = [i for i in INSTRUMENTS[sector] if i != inst]
+    peer = rng.choice(peers)
+    value = round(rng.uniform(7.5, 29.5), 2)
+    peer_value = round(rng.uniform(7.5, 29.5), 2)
+    while abs(peer_value - value) < 2.0:
+        peer_value = round(rng.uniform(7.5, 29.5), 2)
+    s1 = phrasing.relative_value_sentence(
+        rng, COMPANY[inst], COMPANY[peer], value, peer_value)
+    growth = round(rng.uniform(1.5, 22.0), 2)
+    s2 = phrasing.doc_sentence(rng, "order_growth", COMPANY[inst], growth,
+                              "%", sector)
+    facts = [
+        {"name": "valuation_multiple", "value": value, "unit": "x"},
+        {"name": "peer_multiple", "value": peer_value, "unit": "x"},
+        {"name": "order_growth", "value": growth, "unit": "%"},
+    ]
+    spans = {"valuation_multiple": s1, "peer_multiple": s1, "order_growth": s2}
+    doc = w.add_custom_doc("analyst", t, s1 + " " + s2, facts, spans)
+    claim = w.claim(s1, value, "x", doc, s1)
+    return doc, claim
+
+
+def corrective_sell(w, primary):
+    """Return (instrument, notional) that pulls a breached sector back in band.
+
+    It tries the instrument that caused the breach first and then the other
+    held names in the same sector, largest first. The caller must still check
+    for ``None``.
+    """
+    sector = w.instrument_sectors[primary]
+    order = [primary] + sorted(
+        (i for i in w.positions
+         if w.instrument_sectors.get(i) == sector and i != primary
+         and w.positions.get(i, 0.0) > 0.0),
+        key=lambda i: w.positions[i], reverse=True)
+    for inst in order:
+        n = fix_instrument_sell(w, inst)
+        if n is not None:
+            return inst, n
+    return None, None
 
 
 def fix_instrument_sell(w, inst, cushion=0.96, extra=0.001):

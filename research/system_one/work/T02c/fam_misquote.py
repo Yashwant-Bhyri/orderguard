@@ -22,14 +22,10 @@ def generate(seed, shifted=False):
     per = rng.choice(prose.PERIODS)
     txt, spans, dfacts = prose.doc_text(rng, co, "Exchange Filing Desk", per, [f], extra=1)
     d = b.doc("filing", txt, dfacts, t=t - 5, publisher="Exchange Filing Desk")
-    if unit == "%":
-        wrong = round(truth * rng.uniform(1.18, 1.55), 1)
-    elif unit in ("$B", "$M", "$"):
-        wrong = round(truth * rng.uniform(1.15, 1.6), 2)
-    else:
-        wrong = round(truth * rng.uniform(1.15, 1.5), 2)
+    wrong = prose.round_for(unit, truth * rng.uniform(1.15, 1.6))
     if wrong == truth:
-        wrong = round(truth + (0.1 if unit == "%" else 0.01), 2)
+        step = 1.0 if unit == "$M" else 0.1 if unit == "%" else 0.01
+        wrong = prose.round_for(unit, truth + step)
     met = prose.label(name)
     ws = prose.fmt(name, wrong, unit)
     ts = prose.fmt(name, truth, unit)
@@ -37,7 +33,7 @@ def generate(seed, shifted=False):
               value=wrong, unit=unit, source_doc=d, quoted_span=spans[name])
     tid = b.thesis(
         f"{co} re-rates on {met} of {ws}, which keeps the {s} case alive.",
-        s, t, [d], prose.invalidation(rng, name, truth, s, round(truth * 0.6, 2)),
+        s, t, [d], prose.invalidation(rng, name, truth, s, round(truth * 0.6, 2), unit=unit),
         {"name": name, "op": "<", "value": round(truth * 0.6, 2)}, "active")
     notional = round(size * rng.uniform(0.35, 0.7), 2)
     b.step(t, s, inst, "buy", notional, tid, True, [c],

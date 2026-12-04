@@ -42,6 +42,37 @@ trap cleanup EXIT
     du -sh data/ref_v21 | sed 's/^/data\/ref_v21: /'
 
     echo
+    echo "== 2c. surface-form inference (check does not read meta.shifted) =="
+    "$PY" - <<'PY'
+import json
+from pathlib import Path
+
+from og_s1.coherence import _infer_shifted
+from og_s1.schema import Episode
+from og_s1.world import FAMILIES, FAMILIES_V21
+
+total = 0
+bad = []
+for base, families in (("data/ref", FAMILIES), ("data/ref_v21", FAMILIES_V21)):
+    for family in families:
+        for suffix in ("", ".shifted"):
+            path = Path(base) / f"{family}{suffix}.jsonl"
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    episode = Episode.from_dict(data)
+                    total += 1
+                    if _infer_shifted(data) != bool(episode.meta.get("shifted")):
+                        bad.append((path.name, episode.meta.get("seed")))
+print(f"surface-form inference: {total - len(bad)}/{total} episodes match meta.shifted; mismatches={len(bad)}")
+for item in bad[:5]:
+    print("MISMATCH", item)
+raise SystemExit(0 if not bad else 1)
+PY
+
+    echo
     echo "== 3. validate v2.1 =="
     "$PY" -m og_s1.validate data/ref_v21
 
@@ -74,6 +105,7 @@ headings = [
     "== 1. v2 byte-for-byte reproduction ==",
     "== 2. generate reference world v2.1",
     "== 2b. disk use of generated corpus ==",
+    "== 2c. surface-form inference (check does not read meta.shifted) ==",
     "== 3. validate v2.1 ==",
     "== 4. v2 coherence rates and T03 re-score ==",
     "== 5. v2.1 coherence and binding_error pass-bar checks ==",

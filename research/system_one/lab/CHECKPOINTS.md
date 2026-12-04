@@ -1,1 +1,4 @@
 - 2026-11-18T23:07:30Z checkpoint **world-frozen** reached: T01=needs-lead
+- 2026-11-20T06:22:00Z checkpoint **held-out-ready** reached: T02a=needs-lead, T02b=passed, T02c=passed, T03=passed, T06=needs-lead
+- 2026-11-20T13:51:32Z checkpoint **harness-ready** reached: T04=passed, T05=needs-lead, T08=needs-lead, T09=passed
+- 2026-11-21T13:06:56Z checkpoint **benchmark-ready** reached: T15=passed, T16=needs-lead, T17=needs-lead

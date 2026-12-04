@@ -123,12 +123,23 @@ def ece_equal_width(y: Any, probs: Any, n_bins: int = ECE_BINS) -> float:
     return float(total)
 
 
-def ece_adaptive(y: Any, probs: Any, n_bins: int = ECE_BINS) -> float:
+def ece_adaptive(
+    y: Any,
+    probs: Any,
+    n_bins: int = ECE_BINS,
+    row_ids: Any = None,
+) -> float:
     y_arr = np.asarray(y, dtype=float).ravel()
     p_arr = np.asarray(probs, dtype=float).ravel()
     if y_arr.size == 0 or y_arr.size != p_arr.size:
         return float("nan")
-    order = np.argsort(p_arr, kind="mergesort")
+    if row_ids is None:
+        order = np.argsort(p_arr, kind="mergesort")
+    else:
+        # Ties are ordered by the original row id, not by position in the
+        # (re)sampled array.  This makes the adaptive cut deterministic and
+        # lets the fast bootstrap reproduce the naive path exactly under ties.
+        order = np.lexsort((np.asarray(row_ids, dtype=np.int64), p_arr))
     total = 0.0
     for chunk in np.array_split(order, n_bins):
         if chunk.size == 0:
@@ -205,7 +216,7 @@ def bootstrap_metrics(
         buckets["auroc"].append(auroc(yy, pp))
         buckets["brier"].append(brier(yy, pp))
         buckets["ece_15"].append(ece_equal_width(yy, pp, ECE_BINS))
-        buckets["ece_adaptive"].append(ece_adaptive(yy, pp, ECE_BINS))
+        buckets["ece_adaptive"].append(ece_adaptive(yy, pp, ECE_BINS, row_ids=idx))
         if np.any(cc):
             buckets["hold_rate_clean"].append(float(np.mean(pp[cc] > tau)))
         if np.any(yy == 1.0):
@@ -451,6 +462,7 @@ def attribution_scores(
     feature_names: Sequence[str],
     groups: Mapping[str, str],
     episode_ids: np.ndarray | None = None,
+    scored_mask: np.ndarray | None = None,
     n_boot: int = BOOTSTRAP_N,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
@@ -487,8 +499,17 @@ def attribution_scores(
 
     overall_ci = (float("nan"), float("nan"))
     if episode_ids is not None and n_boot > 0 and np.any(mappable):
-        ep = np.asarray(list(episode_ids), dtype=object)
-        unique_ep, episode_inverse = np.unique(ep, return_inverse=True)
+        all_episodes = np.asarray(list(episode_ids), dtype=object)
+        if scored_mask is None:
+            held_episodes = all_episodes
+        else:
+            held_episodes = all_episodes[np.asarray(scored_mask, dtype=bool)]
+        # Resample the full test episode set, not only episodes that happen to
+        # contain a held positive.  The ratio estimator must see the same
+        # sampling frame as the metric; empty episodes contribute 0/0.
+        unique_ep = np.unique(all_episodes)
+        lookup = {value: index for index, value in enumerate(unique_ep)}
+        episode_inverse = np.array([lookup[value] for value in held_episodes], dtype=int)
         n_units = len(unique_ep)
         mult = bootstrap_multiplicities(n_units, n_boot=n_boot, seed=seed)
 
@@ -632,6 +653,39 @@ def split_records(
     return splits
 
 
+def limit_balanced(records: Sequence[Record], limit: int | None) -> list[Record]:
+    """Take at most ``limit`` records, round-robin across families.
+
+    The demo commands cap the training set for runtime.  Taking the first N
+    records of a path-sorted split would select one family (the alphabetically
+    first file), so the cap is filled family by family instead.  Without a cap
+    the records are returned unchanged.
+    """
+    if limit is None:
+        return list(records)
+    limit = int(limit)
+    if limit >= len(records):
+        return list(records)
+    by_family: dict[str, list[Record]] = {}
+    for record in records:
+        by_family.setdefault(record.family, []).append(record)
+    families = sorted(by_family)
+    for family in families:
+        by_family[family].sort(key=lambda record: record.key)
+    chosen: list[Record] = []
+    offset = 0
+    while len(chosen) < limit:
+        added = False
+        for family in families:
+            if offset < len(by_family[family]) and len(chosen) < limit:
+                chosen.append(by_family[family][offset])
+                added = True
+        if not added:
+            break
+        offset += 1
+    return sorted(chosen, key=lambda record: record.key)
+
+
 def stack_records(records: Sequence[Record]) -> dict[str, np.ndarray]:
     if not records:
         return {
@@ -773,6 +827,7 @@ def aggregate_seed_results(per_seed: Sequence[dict[str, Any]]) -> dict[str, Any]
         values: list[float] = []
         ns: list[int] = []
         cis: list[tuple[float, float]] = []
+        proxies: list[float] = []
         for d in per_seed:
             entry = d.get("attribution", {}).get("per_cause", {}).get(cause)
             if entry is None:
@@ -781,7 +836,12 @@ def aggregate_seed_results(per_seed: Sequence[dict[str, Any]]) -> dict[str, Any]
             if entry.get("accuracy") is not None:
                 values.append(float(entry["accuracy"]))
             if entry.get("accuracy_ci") is not None:
-                cis.append((float(entry["accuracy_ci"][0]), float(entry["accuracy_ci"][1])))
+                low, high = float(entry["accuracy_ci"][0]), float(entry["accuracy_ci"][1])
+                if np.isfinite(low) and np.isfinite(high):
+                    cis.append((low, high))
+            proxy = entry.get("proxy_evidence_quality_accuracy")
+            if proxy is not None and np.isfinite(float(proxy)):
+                proxies.append(float(proxy))
         finite = _finite(values)
         mean_ci = [
             float(np.nanmean([lo for lo, _ in cis])) if cis else float("nan"),
@@ -794,6 +854,9 @@ def aggregate_seed_results(per_seed: Sequence[dict[str, Any]]) -> dict[str, Any]
             "n_mean": float(np.mean(ns)) if ns else float("nan"),
             "mean_ci": mean_ci,
         }
+        if proxies:
+            per_cause[cause]["proxy_evidence_quality_accuracy_mean"] = float(np.mean(proxies))
+            per_cause[cause]["proxy_evidence_quality_accuracy_per_seed"] = proxies
     overall_values = [
         float(d["attribution"]["overall_accuracy"])
         for d in per_seed
@@ -1022,9 +1085,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if test_overlap:
         raise RuntimeError(f"round-2 test split overlaps the inspected round-1 test: {test_overlap[:3]}")
     if args.max_train_episodes is not None:
-        splits["train"] = splits["train"][: int(args.max_train_episodes)]
+        splits["train"] = limit_balanced(splits["train"], args.max_train_episodes)
     if args.max_cal_episodes is not None:
-        splits["cal"] = splits["cal"][: int(args.max_cal_episodes)]
+        splits["cal"] = limit_balanced(splits["cal"], args.max_cal_episodes)
+    round1_in_train = len({record.key for record in splits["train"]} & previous_test_keys)
+    round1_in_cal = len({record.key for record in splits["cal"]} & previous_test_keys)
     train = stack_records(splits["train"])
     cal = stack_records(splits["cal"])
     if train["X"].shape[0] == 0 or cal["X"].shape[0] == 0:
@@ -1115,7 +1180,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         contributions,
                         FEATURE_NAMES,
                         GROUPS,
-                        episode_ids=block["keys"][held_positive],
+                        episode_ids=block["keys"],
+                        scored_mask=held_positive,
                         n_boot=n_boot,
                         seed=BOOTSTRAP_SEED,
                     )
@@ -1197,6 +1263,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "bootstrap_seed": BOOTSTRAP_SEED,
             "models": model_names,
             "ebm_n_jobs": 1,
+            "max_train_episodes": args.max_train_episodes,
+            "max_cal_episodes": args.max_cal_episodes,
+            "max_test_episodes": args.max_test_episodes,
         },
         "hyperparameters": hyperparameters,
         "split_provenance": {
@@ -1205,6 +1274,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "round2_test_episodes": len(splits["test"]),
             "round1_test_keys_forbidden": len(previous_test_keys),
             "round2_test_overlap_with_round1": len(test_overlap),
+            "round1_test_episodes_in_round2_train": round1_in_train,
+            "round1_test_episodes_in_round2_cal": round1_in_cal,
+        },
+        "split_family_counts": {
+            name: {
+                family: int(sum(1 for record in splits[name] if record.family == family))
+                for family in sorted({record.family for record in splits[name]})
+            }
+            for name in ("train", "cal", "test")
         },
         "splits": {
             name: {

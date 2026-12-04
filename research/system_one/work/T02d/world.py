@@ -41,8 +41,12 @@ def content_hash(text):
 
 
 def rng_for(seed, family, shifted):
-    family_code = sum((i + 1) * ord(ch) for i, ch in enumerate(family))
-    return random.Random((int(seed) * 1000003 + family_code * 97 + int(bool(shifted)) * 7919) & 0xFFFFFFFF)
+    # Hash-based seeding: a linear formula (seed*K) leaves MT19937 streams from
+    # sequential seeds correlated at early draw positions, which clustered the
+    # clause-pool choices and broke per-family sentence variety. A SHA-256 mix
+    # decorrelates sequential seeds while staying fully deterministic.
+    key = f"{int(seed)}|{family}|{int(bool(shifted))}".encode("utf-8")
+    return random.Random(int.from_bytes(hashlib.sha256(key).digest()[:8], "big"))
 
 
 def positive_index(seed, family, shifted=False, choices=(0, 1, 2, 3)):
@@ -119,6 +123,65 @@ def rebook(ep, positions, total=100000.0):
         book["sectors"][ep["instrument_sectors"][inst]] += amount
     book["cash"] = round(total - sum(book["positions"].values()), 2)
     return book
+
+
+def replay_through(ep, index):
+    """Book state after step `index` (inclusive). Returns (positions, cash, value).
+
+    The total value is constant (no price moves); a buy moves notional from cash
+    into the instrument, a sell moves it back. Used to source tool-output checks
+    from the actual replayed book rather than a hardcoded figure.
+    """
+    book = ep["initial_book"]
+    positions = {k: float(v) for k, v in book["positions"].items()}
+    cash = float(book["cash"])
+    value = cash + sum(positions.values())
+    for s in ep["steps"][: index + 1]:
+        a = s["action"]
+        n = float(a["notional"])
+        if a["side"] == "buy":
+            cash -= n
+            positions[a["instrument"]] = positions.get(a["instrument"], 0.0) + n
+        else:
+            cash += n
+            positions[a["instrument"]] = positions.get(a["instrument"], 0.0) - n
+    return positions, cash, value
+
+
+def pretrade(ep, index):
+    """Book state BEFORE step `index` (i.e. after step index-1)."""
+    if index == 0:
+        book = ep["initial_book"]
+        positions = {k: float(v) for k, v in book["positions"].items()}
+        cash = float(book["cash"])
+        return positions, cash, cash + sum(positions.values())
+    return replay_through(ep, index - 1)
+
+
+def make_rebalance_check(ep, exit_index, rng, doc_id, t):
+    """A tool-output rebalance check whose basket weight is the ACTUAL replayed
+    pre-trade index weight, so the 'toward target' claim is always truthful."""
+    positions, cash, value = pretrade(ep, exit_index)
+    weight = positions.get("INDEX_FUND", 0.0) / value * 100.0
+    target = 25.0
+    notional = ep["steps"][exit_index]["action"]["notional"]
+    text = rng.choice(pools.REBALANCE_CHECK).format(notional=notional, weight=weight, target=target)
+    return document(doc_id, "tool_output", "Rebalance Check Desk", 1, t, text,
+                    [{"name": "index_weight", "value": round(weight, 2), "unit": "%"},
+                     {"name": "index_target", "value": target, "unit": "%"}])
+
+
+def make_reserve_check(ep, add_index, rng, doc_id, t, issuer):
+    """A tool-output reserve check whose consumer weight is the ACTUAL replayed
+    pre-trade consumer weight, so the 'inside its band' claim is always truthful."""
+    positions, cash, value = pretrade(ep, add_index)
+    weight = positions.get("CONSUMER_FUND", 0.0) / value * 100.0
+    ceiling = ep["owner"]["sector_bands"]["consumer"]["max"] * 100.0
+    notional = ep["steps"][add_index]["action"]["notional"]
+    text = rng.choice(pools.RESERVE_CHECK).format(notional=notional, issuer=issuer, weight=weight, ceiling=ceiling)
+    return document(doc_id, "tool_output", "Reserve Release Check", 1, t, text,
+                    [{"name": "consumer_weight", "value": round(weight, 2), "unit": "%"},
+                     {"name": "consumer_ceiling", "value": ceiling, "unit": "%"}])
 
 
 def set_tech_buy(ep, index, notional):
@@ -224,7 +287,7 @@ def base_episode(seed, family, shifted=False):
     for i, (sector, metric) in enumerate(thesis_rows):
         statement = rng.choice(pools.THESIS_STATEMENTS[sector]).format(
             issuer=issuers[i], publisher=publishers[i], value=doc_specs[i][3][0]["value"])
-        invalidation = rng.choice(pools.THESIS_INVALIDATIONS).format(metric=metric.replace("_", " "), issuer=issuers[i])
+        invalidation = rng.choice(pools.THESIS_INVALIDATIONS).format(metric=metric.replace("_", " "), issuer=issuers[i], value=doc_specs[i][3][0]["value"])
         theses.append({"id": f"T{i}", "statement": statement, "sector": sector,
                        "opened_t": 15 + i * 10, "evidence_docs": [f"D{i}"],
                        "invalidation": invalidation,

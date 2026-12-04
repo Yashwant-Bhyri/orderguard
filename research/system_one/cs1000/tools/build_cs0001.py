@@ -684,11 +684,8 @@ The case is a draft pending founder review. Read `case_truths.json` and `labels.
 
 
 def main():
-    case, labels = build_case()
-    write_outputs(case, labels)
-    print(f"wrote {len(case['items'])} information items, {len(case['decisions'])} decisions, {len(labels)} labels")
-    print(f"long documents: {[ (i['id'], len(i['text'].split())) for i in case['items'] if i['id'] in case['author_annotations']['long_document_ids'] ]}")
-    print(f"output: {CASE_DIR}")
+    from build_cs0001_v2 import main as build_v2
+    build_v2()
 
 if __name__ == "__main__":
     main()

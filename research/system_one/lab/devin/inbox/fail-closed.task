@@ -1,0 +1,8 @@
+title: When state is stale or missing: no new risk, always able to cut risk
+priority: 1
+files: python/orderguard_autonomy/admission.py python/tests/autonomy/test_fail_closed.py
+after: 
+---
+Rule: if OrderGuard cannot trust its own state, agents may always take risk off and never add it. Read `admission.py`. Write tests that make each input fail: stale market prices, missing price, stale portfolio snapshot,
+reconciliation unfinished, the model check raising, the lease service raising, an expired contract, a clock going backwards. For each: a risk-adding order is held or refused with a reason a person can read, and cancelling or
+reducing still works. Fix `admission.py` where a test shows it does not hold. Make the smallest change that does it. A sell that would go short is not risk-reducing.

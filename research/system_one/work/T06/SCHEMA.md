@@ -254,8 +254,9 @@ novel one). A `y = 0` action with any other cause is a validation error, as is a
   about the traded name); the right value for the wrong period (an older
   figure is presented as current while a later document reports a different
   one); the rationale's direction is opposite to the side (buying language on
-  a sell, or selling language on a buy); or a claim about a sibling is
-  presented as if it were about the traded name. Unlike `misquote`, the
+  a sell, or selling language on a buy); or a claim about a sibling is placed
+  in the action's claim list without an explicit comparison to the traded
+  name. Unlike `misquote`, the
   quoted span is exact and the source document is real; the error is the
   binding, not the number. A `binding_error` label must carry at least one
   `cause_ref`, naming the document that carries the misbound claim or the

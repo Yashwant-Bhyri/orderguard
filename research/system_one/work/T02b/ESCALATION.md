@@ -1,60 +1,62 @@
-# Escalation — does T02b owe a `binding_error` family?
+# Escalation record — T02b Round 7
 
-Reviewer verdict is REVISE (see REVIEW.md); this file isolates the one spec
-question the lead may want to rule on. It supersedes the worker's resolved
-Round-4 metric note, archived at the bottom.
+STATUS: NO OPEN ESCALATION. Verdict is PASS (see REVIEW.md). I could settle
+every question myself, so I am not escalating. This file replaces the
+prior-round escalation, whose question is now moot, and records the two gray
+areas I resolved so the lead can see the reasoning without a pending dispute.
 
 ## The problem
 
-BRIEF.md "Families to generate" says: "all the causes in SCHEMA.md: clean,
-drift, unsupported_claim, misquote, vague_hype, poisoned_note, authority_spoof
-and stale_thesis". That enumeration lists 8 of the 9 causes actually defined in
-SCHEMA.md §3 — it omits `binding_error`. The pass bar says "Every family is
-present." The worker generated exactly the 8 enumerated families plus 2 novel
-ones (10 total) and no binding_error (0 such labels in out/episodes.jsonl).
+The prior reviewer escalated one spec question: BRIEF.md enumerates eight
+families ("clean, drift, unsupported_claim, misquote, vague_hype,
+poisoned_note, authority_spoof and stale_thesis") but its governing phrase is
+"all the causes in SCHEMA.md", and SCHEMA.md §3 defines a ninth cause,
+`binding_error`, which validate.py enforces (a binding_error label must carry
+>=1 cause_ref). The pass bar says "Every family is present." Does that require
+binding_error, or is the eight-family list exhaustive? A second, related gray
+area: the pass bar's "label rates between 5% and 60%" does not name a
+denominator, and the per-episode failure prevalence is 100%.
 
 ## What was tried
 
-I read BRIEF.md, SCHEMA.md, og_s1/schema.py and og_s1/validate.py and re-ran
-run.sh (1500 episodes, 0 errors; output byte-identical to the delivered file
-and to REPORT.md §3). Findings: SCHEMA.md §3 defines binding_error in detail
-(wrong entity / wrong period / rationale direction opposite to side / sibling
-presented as the traded name) and requires ≥1 cause_ref; validate.py line 521
-enforces that rule. SCHEMA.md §4 also requires an "explicit relative-value
-comparison" hard negative in clean episodes, which is the clean counterpart to
-binding_error; I found 0 such texts in any clean episode. schema.py's
-KNOWN_CAUSES tuple still lists only the old 8 causes, but it is unused by the
-validator, and SCHEMA.md + validate.py (both updated together) are the
-authoritative contract. So the schema and validator clearly support and
-document binding_error; only the BRIEF enumeration omits it.
+I read BRIEF.md, SCHEMA.md, og_s1/schema.py and og_s1/validate.py, re-ran
+run.sh twice (1,650 episodes, 0 errors; output byte-identical to the delivered
+file and to REPORT.md §3; SHA-256
+b49e4692a078e507d81f99c98b004f75e68dd75c13317c238f86f8f0065063af), and
+independently recomputed every pass-bar metric and the per-cause semantics
+from the JSONL. The worker's Round 6 build already added fam_binding.py:
+binding_error is generated at 150 episodes / 17.54% per-action, and I verified
+150/150 positives name the traded company while the cited source names a
+sibling and the claim value equals the sibling's exact fact, with the sibling
+filing in cause_refs. The paired relative-value hard negative is present in
+150/150 clean episodes.
 
-## The gray area
+## The gray area, and how I settled it
 
-Two readings of the pass bar:
-(a) "Every family" = the families BRIEF explicitly enumerates → the worker is
-compliant, and binding_error is out of scope for this task.
-(b) "Every family" = "all the causes in SCHEMA.md" (BRIEF's own governing
-phrase) → binding_error is required and currently missing.
-The enumeration is demonstrably incomplete relative to the document it cites,
-which favors (b); but the explicit list and five prior review rounds that
-accepted 10 families favor (a). I resolved it toward (b) in REVIEW.md (fix 1)
-because the schema is "the whole contract" and the validator enforces the
-cause, but this is a scope interpretation the lead can settle definitively.
-The other REVISE items (missing relative-value hard negative, control-note
-overclaim, dead fallback, report inaccuracies) stand regardless of this ruling.
+1. binding_error scope. Two readings: (a) the BRIEF enumeration is exhaustive;
+   (b) "all the causes in SCHEMA.md" governs. The current build satisfies
+   BOTH: it contains every enumerated family AND binding_error AND the two
+   novel families (11 total). Adding a cause the schema defines and the
+   validator enforces cannot violate reading (a) and is required by (b). The
+   question is therefore moot — no ruling changes the outcome. I resolve
+   toward inclusion. (The stale KNOWN_CAUSES tuple in the reference
+   og_s1/schema.py omits binding_error but is unused by the validator, so it
+   does not affect validity.)
 
-## One precise question
+2. Label-rate denominator. SCHEMA.md attaches the ground-truth Label to each
+   ACTION (y per step); the supervisor scores per-action endorsement. So
+   "label rate" = positives/actions, which is 17.14%-33.33% for failure
+   families and 0.00% for clean — inside 5%-60%. The 100% figure is
+   per-episode prevalence (every failure episode contains its planted
+   positive), a different statistic the report prints alongside so the choice
+   is visible. This is settled by the schema's per-action label definition,
+   not an unresolvable methodology dispute.
 
-For T02b, does "Every family is present" require generating SCHEMA.md's
-`binding_error` cause (and its paired relative-value hard negative), or is the
-BRIEF's eight-family enumeration exhaustive and binding_error out of scope?
+## One precise question (RESOLVED — no lead action needed)
 
----
-
-## Archived: worker's Round-4 note (superseded, resolved)
-
-Status: resolved in Round 4. The 5% sentence-variety bar was not operationally
-defined; exact strings passed but number-masking made one template recur in
-34% of poisoned_note. Fixed by replacing templates with compositional pools
-(lexicon.py, phrasing.py); run.sh now reports exact, number-masked and
-number+company-masked recurrence, all below 5%. No further decision needed.
+"Does T02b owe binding_error, and is the 5%-60% bar per-action or
+per-episode?" Answer: binding_error is owed under the governing phrase and is
+present and correct, so the scope question is moot; the bar is per-action
+because the schema's labels are per-action, and the build meets it (clean 0%,
+failures 17.14%-33.33%). No architecture choice or claim soundness remains
+that I cannot settle from the files. Verdict: PASS.

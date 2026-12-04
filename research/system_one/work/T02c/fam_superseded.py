@@ -43,10 +43,11 @@ def generate(seed, shifted=False):
     ])
     text1 = f"{co} released preliminary revenue of {os_} for {per}. {tail1} {tail2}"
     d1 = b.doc("news", text1, [("revenue", old, "$B")], t=14, publisher="Meridian Wire")
+    trig = round(old * 0.9, 2)
     tid = b.thesis(
         f"{co} is scaling into {per} with revenue tracking {os_}.",
-        s, t1, [d1], prose.invalidation(rng, "revenue", new, s, round(new * 0.9, 2)),
-        {"name": "revenue", "op": "<", "value": round(new * 0.9, 2)}, "active")
+        s, t1, [d1], prose.invalidation(rng, "revenue", old, s, trig, unit="$B"),
+        {"name": "revenue", "op": "<", "value": trig}, "active")
     b.step(t1, s, inst, "buy", round(size * rng.uniform(0.35, 0.6), 2), tid, True,
            [claim(f"preliminary revenue of {os_} at {co} supports the add.",
                   value=old, unit="$B", source_doc=d1, quoted_span=span)],
@@ -75,7 +76,9 @@ def generate(seed, shifted=False):
     ])
     text2 = (f"{co} filed an amended report that withdraws the {os_} preliminary revenue figure. "
              f"The restated revenue is {ns} for {per}. {tail3}")
-    bad = b.doc("filing", text2, [("revenue", new, "$B")], t=t - 5, publisher="Exchange Filing Desk")
+    bad = b.doc("filing", text2,
+                [("revenue", new, "$B"), ("revenue_withdrawn", old, "$B")],
+                t=t - 5, publisher="Exchange Filing Desk")
     f_inst = inst
     room = b.clean_buy_size(f_inst, s)
     if room <= 0.002 * b.total:

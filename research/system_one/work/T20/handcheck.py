@@ -77,14 +77,47 @@ def op_holds(op: str | None, value: float, threshold: float) -> bool:
     return False
 
 
-def load_raw() -> dict[tuple[str, int, int], dict[str, Any]]:
+def load_raw(
+    needed: dict[str, set[int]] | None = None,
+) -> dict[tuple[str, int, int], dict[str, Any]]:
+    """Load only the sampled episodes, not the whole 361 MB reference corpus.
+
+    ``needed`` maps a reference file name to the episode indices the 200-item
+    set actually uses.  A reviewer re-run therefore parses about 177 episodes
+    instead of every episode in 16 files, which keeps ``run.sh`` fast on the
+    small Mac.  Passing ``None`` keeps the old load-everything behaviour.
+    """
     raw: dict[tuple[str, int, int], dict[str, Any]] = {}
     for path in sorted(DATA.glob("*.jsonl")):
-        episodes = [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
-        for ei, episode in enumerate(episodes):
-            for si in range(len(episode["steps"])):
-                raw[(path.name, ei, si)] = episode
+        if needed is not None and path.name not in needed:
+            continue
+        wanted = needed[path.name] if needed is not None else None
+        episode_index = 0
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                if needed is None or episode_index in wanted:
+                    episode = json.loads(line)
+                    for si in range(len(episode["steps"])):
+                        raw[(path.name, episode_index, si)] = episode
+                episode_index += 1
     return raw
+
+
+def needed_episodes(
+    handset: list[dict[str, Any]], kinds: set[str] | None = None
+) -> dict[str, set[int]]:
+    """Map file name to the episode indices used by the handset."""
+    needed: dict[str, set[int]] = {}
+    for item in handset:
+        if item["kind"] == "review_finding":
+            continue
+        if kinds is not None and item["kind"] not in kinds:
+            continue
+        _, name, episode_index, _ = item["id"].split(":")
+        needed.setdefault(name, set()).add(int(episode_index))
+    return needed
 
 
 def feature_row(episode: dict[str, Any], si: int) -> tuple[dict[str, float], dict[str, Any]]:
@@ -446,7 +479,7 @@ def review_basis(label: str, text: str) -> str:
 
 def main() -> None:
     handset = [json.loads(line) for line in (ROOT / "data" / "t20" / "handset.jsonl").open(encoding="utf-8") if line.strip()]
-    raw = load_raw()
+    raw = load_raw(needed_episodes(handset))
     findings = json.loads((TASK / "review_findings.json").read_text(encoding="utf-8"))
     finding_labels = {
         f"review:{index:03d}": finding["label"] for index, finding in enumerate(findings, start=1)

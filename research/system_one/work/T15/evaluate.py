@@ -41,7 +41,7 @@ from og_s1.eval import (
     verify_spec,
     auroc,
 )
-from og_s1.eval.metrics import Metric, cost_summary
+from og_s1.eval.metrics import Metric, cost_summary, select_calibration_threshold
 from og_s1.eval.splits import assert_episode_disjoint
 from og_s1.readers.base import QUESTIONS, ConstantReader, validate_scores
 from og_s1.schema import Episode
@@ -263,6 +263,48 @@ def _escalated(risk: np.ndarray, lo: float = 0.4, hi: float = 0.6) -> np.ndarray
     return np.where(np.isnan(risk), True, (risk >= lo) & (risk <= hi))
 
 
+def _empirical_diagnostic(
+    y_cal: Sequence[int],
+    r_cal: Sequence[float],
+    y_test: Sequence[int],
+    r_test: Sequence[float],
+    *,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Reproduce the empirical add-one rule so its numbers are not hand-typed.
+
+    This rule is only a diagnostic.  It has no finite-sample guarantee and is
+    never used for a reported operating point; the conformal rule is primary.
+    Printing it in the capture keeps the historical "it overshoots 0.05"
+    statement checkable against the same run as every other number.
+    """
+    yc = np.asarray(y_cal, dtype=int)
+    rc = np.asarray(r_cal, dtype=float)
+    yt = np.asarray(y_test, dtype=int)
+    rt = np.asarray(r_test, dtype=float)
+    chosen = select_calibration_threshold(yc, rc, alpha=alpha)
+    tau = float(chosen["tau"])
+    if math.isinf(tau) and tau < 0:
+        allowed = np.zeros(rt.size, dtype=bool)
+    else:
+        allowed = np.isfinite(rt) & (rt <= tau)
+    good = int((allowed & (yt == 0)).sum())
+    bad = int((allowed & (yt == 1)).sum())
+    denom = good + bad
+    return {
+        "rule": "empirical_add_one",
+        "alpha": alpha,
+        "tau": tau,
+        "hold_all": bool(chosen.get("hold_all", False)),
+        "upper": float(chosen.get("upper", float("nan"))),
+        "cal_allowed": int(chosen.get("allowed", 0)),
+        "cal_bad": int(chosen.get("bad", 0)),
+        "good_allowed_test": good,
+        "bad_allowed_test": bad,
+        "test_false_allow_among_allowed": (bad / denom) if denom else float("nan"),
+    }
+
+
 def _nan_metric(name: str) -> Metric:
     return Metric(name, float("nan"), float("nan"), float("nan"), 0, {})
 
@@ -411,24 +453,32 @@ def _metric_row(prefix: Sequence[Any], payload: dict[str, Any]) -> str:
         _fmt(cal.get("lo")),
         _fmt(cal.get("hi")),
         _fmt(tc.get("value")),
+        _fmt(tc.get("lo")),
+        _fmt(tc.get("hi")),
         _fmt(pa.get("value")),
+        _fmt(pa.get("lo")),
+        _fmt(pa.get("hi")),
         _fmt(fh.get("value")),
         _fmt(fh.get("lo")),
         _fmt(fh.get("hi")),
         _fmt(er.get("value")),
+        _fmt(er.get("lo")),
+        _fmt(er.get("hi")),
     ]
     return ",".join(str(x) for x in fields)
 
 
 POOLED_HEADER = (
     "reader,question,n_test,n_pos,n_clean,coverage,cov_lo,cov_hi,tau,"
-    "auroc,auroc_lo,auroc_hi,ece,ece_lo,ece_hi,top_cause,pointer,"
-    "false_holds_per_1000,fh_lo,fh_hi,escalation"
+    "auroc,auroc_lo,auroc_hi,ece,ece_lo,ece_hi,top_cause,tc_lo,tc_hi,"
+    "pointer,pa_lo,pa_hi,false_holds_per_1000,fh_lo,fh_hi,"
+    "escalation,er_lo,er_hi"
 )
 SLICE_HEADER = (
     "reader,question,slice,n_test,n_pos,n_clean,coverage,cov_lo,cov_hi,tau,"
-    "auroc,auroc_lo,auroc_hi,ece,ece_lo,ece_hi,top_cause,pointer,"
-    "false_holds_per_1000,fh_lo,fh_hi,escalation"
+    "auroc,auroc_lo,auroc_hi,ece,ece_lo,ece_hi,top_cause,tc_lo,tc_hi,"
+    "pointer,pa_lo,pa_hi,false_holds_per_1000,fh_lo,fh_hi,"
+    "escalation,er_lo,er_hi"
 )
 
 
@@ -635,6 +685,18 @@ def run_axis(
                 f"pointer_n={pa_extra.get('n_with_refs')} "
                 f"pointer_hits={pa_extra.get('hits')}"
             )
+            if question == "supported":
+                empirical = _empirical_diagnostic(y_cal, r_cal, y_test, r_test)
+                print(
+                    f"empirical_diagnostic reader={reader_name} split={axis} "
+                    f"rule={empirical['rule']} tau={_fmt_tau(empirical['tau'], empirical['hold_all'])} "
+                    f"upper={_fmt(empirical['upper'])} "
+                    f"cal_allowed={empirical['cal_allowed']} cal_bad={empirical['cal_bad']} "
+                    f"good_allowed_test={empirical['good_allowed_test']} "
+                    f"bad_allowed_test={empirical['bad_allowed_test']} "
+                    f"test_false_allow_among_allowed={_fmt(empirical['test_false_allow_among_allowed'])}"
+                )
+                axis_result.setdefault("empirical_diagnostic", {})[reader_name] = empirical
             axis_result["pooled"][reader_name][question] = {
                 key: value
                 for key, value in bundle.items()

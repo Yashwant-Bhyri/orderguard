@@ -22,7 +22,7 @@ import handcheck as h  # noqa: E402
 def main() -> None:
     handset = [json.loads(line) for line in (Path(__file__).resolve().parents[2] / "data" / "t20" / "handset.jsonl").open(encoding="utf-8") if line.strip()]
     handcheck = json.loads((TASK / "handcheck.json").read_text(encoding="utf-8"))
-    raw = h.load_raw()
+    raw = h.load_raw(h.needed_episodes(handset, kinds={"ref_action"}))
 
     agree = Counter()
     total = Counter()

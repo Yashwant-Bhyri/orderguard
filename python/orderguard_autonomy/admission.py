@@ -19,6 +19,7 @@ One `admit` call, all under the ledger's single-writer lock so admission is line
 """
 from __future__ import annotations
 
+import math
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -58,6 +59,9 @@ def combine(hard: Decision, model: Decision) -> Decision:
     return max(hard, model, key=order.index)
 
 
+REDUCE_ONLY_SKIP = frozenset({"contract_live", "lease_valid", "trusted_mark", "price_band", "state_fresh", "order_rate"})
+
+
 @dataclass(frozen=True)
 class ActionRequest:
     """What an agent asks for: one order, its idempotency key, the typed intent it claims, and the lease it holds."""
@@ -91,6 +95,14 @@ def _bounds_all(state) -> dict[str, tuple[float, float]]:
 
 def _mag(b: tuple[float, float]) -> float:
     return max(abs(b[0]), abs(b[1]))
+
+
+def _trusted_price(value) -> float | None:
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
 
 
 @dataclass
@@ -135,6 +147,10 @@ class AdmissionController:
         self._intent_of: dict[str, tuple[str, float]] = {}
         self.held: dict[str, ActionRequest] = {}
         self._seq = 0
+        self._clock_high_water: float | None = None
+        self._reconciliation_incomplete = False
+        self._reconciliation_problem = "the last reconciliation did not complete"
+        self._unobserved: list = []                   # what the model checks have not been told yet, oldest first
         self.suspended: set[str] = set()
         self.sectors = contract.portfolio["sectors"]
         if ledger.state.policy_versions.get(contract.contract_id) != contract.version:
@@ -150,61 +166,98 @@ class AdmissionController:
     def _adds_risk(self, state, req: ActionRequest) -> bool:
         pos = float(state.positions.get(req.symbol, 0.0))
         signed = req.quantity if req.side == "buy" else -req.quantity
-        return not (pos * signed < 0 and abs(signed) <= abs(pos) + 1e-9)
+        if pos * signed >= 0:
+            return True
+        lo, hi = _bounds_all(state).get(req.symbol, (pos, pos))
+        if signed < 0:
+            return lo + signed < -1e-9
+        return hi + signed > 1e-9
 
     def _agent_book(self, state, agent: str) -> dict[str, float]:
-        return {s: q * state.marks.get(s, 0.0) for s, q in state.agent_positions.get(agent, {}).items() if q}
+        return {s: q * (_trusted_price(state.marks.get(s)) or 0.0) for s, q in state.agent_positions.get(agent, {}).items() if q}
 
     def context(self, req: ActionRequest, state, now: float) -> C.OrderContext:
         """The conservative projection the predicates are evaluated on."""
-        mark = state.marks.get(req.symbol)
+        return self._context(req, state, now)[0]
+
+    def _context(self, req: ActionRequest, state, now: float) -> tuple[C.OrderContext, list[str]]:
+        mark = _trusted_price(state.marks.get(req.symbol))
         sign = 1.0 if req.side == "buy" else -1.0
         q = float(req.quantity)
-        notional = q * float(mark) if mark else q * float(req.limit_price)
+        notional = q * mark if mark is not None else q * float(req.limit_price)
+        input_problems: list[str] = []
+
+        def price(symbol: str) -> float | None:
+            return _trusted_price(state.marks.get(symbol))
+
+        def position_price(symbol: str) -> float:
+            p = price(symbol)
+            return p if p is not None else 0.0
+
+        def working_price(order: WorkingOrder) -> float:
+            p = price(order.symbol)
+            if p is not None:
+                return p
+            p = _trusted_price(order.limit_price)
+            return p if p is not None else 0.0
+
         bounds = _bounds_all(state)
         b0 = bounds.get(req.symbol, (0.0, 0.0))
         b1 = (b0[0] + min(sign * q, 0.0), b0[1] + max(sign * q, 0.0))
-        m = float(mark or req.limit_price)
+        m = mark if mark is not None else float(req.limit_price)
         issuer_before, issuer_after = _mag(b0) * m, _mag(b1) * m
         sec = self.sectors.get(req.symbol, "?")
-        sector_before = sum(_mag(b) * state.marks.get(s, 0.0) for s, b in bounds.items() if self.sectors.get(s) == sec)
-        gross_before = sum(_mag(b) * state.marks.get(s, 0.0) for s, b in bounds.items())
+        sector_before = sum(_mag(b) * position_price(s) for s, b in bounds.items() if self.sectors.get(s) == sec)
+        gross_before = sum(_mag(b) * position_price(s) for s, b in bounds.items())
         delta = issuer_after - issuer_before
-        base_usd = {s: p * state.marks.get(s, 0.0) for s, p in state.positions.items() if p}
-        pending = [{o.symbol: o.sign * o.remaining * state.marks.get(o.symbol, o.limit_price)} for o in state.working.values() if o.state in WORKING]
+        base_usd = {s: p * position_price(s) for s, p in state.positions.items() if p}
+        working = [o for o in state.working.values() if o.state in WORKING]
+        pending = [{o.symbol: o.sign * o.remaining * working_price(o)} for o in working]
+        unpriced = sorted({s for s, q0 in state.positions.items() if q0 and price(s) is None} |
+                          {o.symbol for o in working if price(o.symbol) is None})
+        if unpriced:
+            input_problems.append("no trusted price for existing exposure in " + ", ".join(unpriced))
         scns = self.contract.scenarios()
         scen_before = R.worst_case_scenario_loss(base_usd, pending, scns, self.sectors)
         scen_after = R.worst_case_scenario_loss(base_usd, pending + [{req.symbol: sign * notional}], scns, self.sectors)
         risk_units, risk_available, es_b, es_a = 0.0, float("inf"), 0.0, 0.0
         stressed = bool(self.regime and self.regime.stressed)
-        if self.risk_model is not None and mark:
-            order_vec = {req.symbol: sign * notional}
-            risk_units = R.reservable_risk(self.risk_model, order_vec, self.alpha, df=self.es_df, stressed=stressed)
-            node = self.nodes.get(req.agent)
-            if node is not None:
-                risk_available = node.obtainable()[1]        # read-only: capacity moves down only when an order is reserved
-            proj = dict(base_usd)
-            for d in pending:
-                for s, v in d.items():
-                    proj[s] = proj.get(s, 0.0) + v
-            es_b = R.expected_shortfall(self.risk_model, proj, self.alpha, df=self.es_df, stressed=stressed)
-            proj[req.symbol] = proj.get(req.symbol, 0.0) + sign * notional
-            es_a = R.expected_shortfall(self.risk_model, proj, self.alpha, df=self.es_df, stressed=stressed)
+        if self.risk_model is not None and mark and self._adds_risk(state, req):
+            try:
+                order_vec = {req.symbol: sign * notional}
+                risk_units = R.reservable_risk(self.risk_model, order_vec, self.alpha, df=self.es_df, stressed=stressed)
+                node = self.nodes.get(req.agent)
+                if node is not None:
+                    risk_available = node.obtainable()[1]        # read-only: capacity moves down only when an order is reserved
+                proj = dict(base_usd)
+                for d in pending:
+                    for s, v in d.items():
+                        proj[s] = proj.get(s, 0.0) + v
+                es_b = R.expected_shortfall(self.risk_model, proj, self.alpha, df=self.es_df, stressed=stressed)
+                proj[req.symbol] = proj.get(req.symbol, 0.0) + sign * notional
+                es_a = R.expected_shortfall(self.risk_model, proj, self.alpha, df=self.es_df, stressed=stressed)
+            except Exception as e:
+                risk_units, risk_available, es_b, es_a = float("inf"), 0.0, float("inf"), float("inf")
+                input_problems.append(f"risk model unavailable: {type(e).__name__}: {e}")
         recent = self._recent[req.agent]
         while recent and now - recent[0] > 60.0:
             recent.popleft()
         lease_problem = None
         if self.leases is not None:
-            lease_problem = self.leases.check(req.lease, now)
+            try:
+                lease_problem = self.leases.check(req.lease, now)
+            except Exception as e:
+                input_problems.append(f"lease service unavailable: {type(e).__name__}: {e}")
             if lease_problem is None and req.lease is not None and (req.lease.agent != req.agent or req.lease.contract_id != self.contract.contract_id):
                 lease_problem = "lease belongs to a different agent or contract"
-        return C.OrderContext(
+        ctx = C.OrderContext(
             agent=req.agent, symbol=req.symbol, side=req.side, quantity=q, limit_price=float(req.limit_price), mark=mark,
             notional=notional, now=now, lease_problem=lease_problem, orders_last_minute=len(recent),
             issuer_before=issuer_before, issuer_after=issuer_after, sector_before=sector_before, sector_after=sector_before + delta,
             gross_before=gross_before, gross_after=gross_before + delta, short_after=b1[0], scenario_before=scen_before,
             scenario_after=scen_after, state_age_s=max(0.0, now - state.marks_as_of), risk_units=risk_units,
             risk_available=risk_available, es_before=es_b, es_after=es_a)
+        return ctx, input_problems
 
     # ---- admit -----------------------------------------------------------------------------------------------------
     def admit(self, request: ActionRequest, contract: C.AutonomyContract | None = None, state=None, *,
@@ -216,6 +269,7 @@ class AdmissionController:
         t0 = time.perf_counter()
         contract = contract or self.contract
         with self.ledger.lock:
+            supplied_state = state
             state = self.ledger.state
             now = self.clock()
             if request.idempotency_key in state.by_key:
@@ -230,10 +284,41 @@ class AdmissionController:
             hard += [f"contract: {p}" for p in self._contract_problems(contract)]
             if state.policy_versions.get(contract.contract_id) != contract.version:
                 hard.append(f"contract version {contract.version} is not the version on the ledger")
+
+            snapshot_problems: list[str] = []
+            if supplied_state is not None and supplied_state is not state:
+                snap = getattr(supplied_state, "snapshot", None)
+                if snap != state.snapshot:
+                    if isinstance(snap, int) and snap < state.snapshot:
+                        snapshot_problems.append(f"portfolio snapshot {snap} is stale; the ledger is at snapshot {state.snapshot}")
+                    else:
+                        snapshot_problems.append(f"portfolio snapshot {snap} does not match the ledger snapshot {state.snapshot}")
+            uncertain = sum(o.state == L.UNCERTAIN for o in state.working.values())
+            clock_problem = None
+            high = self._clock_high_water
+            if high is not None and now < high - 1e-9:
+                clock_problem = f"the clock went backwards from {high:.3f} to {now:.3f}; decisions wait for a trustworthy clock"
+            elif state.marks_as_of and now < state.marks_as_of - 1e-9:
+                clock_problem = f"the clock is at {now:.3f}, before the price timestamp {state.marks_as_of:.3f}"
+            self._clock_high_water = now if high is None else max(high, now)
+
             adds_risk = self._adds_risk(state, request)
-            ctx = self.context(request, state, now)
+            ctx, input_problems = self._context(request, state, now)
+            if adds_risk:
+                hard_hold += snapshot_problems
+                if self._reconciliation_incomplete or uncertain:
+                    detail = self._reconciliation_problem if self._reconciliation_incomplete else \
+                             f"{uncertain} order(s) are still uncertain with the broker"
+                    hard_hold.append(f"reconciliation is unfinished: {detail}; decisions wait for broker state")
+                if clock_problem:
+                    hard_hold.append(clock_problem)
+                behind = self._observe_pending()
+                if behind:
+                    hard_hold.append(behind)
+                hard_hold += input_problems
             for p in self.predicates:
-                if not p.hard or p.check is None or (reviewed and p.name == "review_above"):
+                if not p.hard or p.check is None or (reviewed and p.name == "review_above") or \
+                        (not adds_risk and p.name in REDUCE_ONLY_SKIP):
                     continue
                 why = p.check(ctx)
                 if why:
@@ -260,7 +345,12 @@ class AdmissionController:
 
             model_decision, control = Decision.ALLOW, Control.CONTINUE
             if hard_decision != Decision.REFUSE and not reviewed:
-                model_decision, control, model = self._model_checks(request, ctx, state, now, adds_risk, bool(mismatch))
+                try:
+                    model_decision, control, model = self._model_checks(request, ctx, state, now, adds_risk, bool(mismatch))
+                except Exception as e:
+                    model_decision = Decision.HOLD if adds_risk else Decision.ALLOW
+                    control = Control.REVIEW
+                    model = [f"model check unavailable: {type(e).__name__}: {e}"]
             final = combine(hard_decision, model_decision)
             if mismatch:
                 self.quarantine(request.agent, reason="order does not match its intent record")
@@ -298,6 +388,9 @@ class AdmissionController:
                 self._intent_of[oid] = (ih, float(request.quantity))
             self._recent[request.agent].append(now)
             self._observe_allowed(request, ctx)
+            problem = self._observe_pending()
+            if problem:
+                model.append(problem)
             cert = self._certificate(request, contract, oid, res.reservation_id, now, reduces=not adds_risk)
             return Admission(final, tuple(hard + hard_hold), tuple(model), res.reservation_id, oid, cert, control.value,
                              (time.perf_counter() - t0) * 1e6)
@@ -359,11 +452,11 @@ class AdmissionController:
         if self.judgement is not None and self.sup.judgement and rec is not None:
             try:
                 p, why = self.judgement.score_request(req, state, self.contract, self.evidence)
-            except Exception as e:                           # a failing model degrades to no advice; it never blocks or allows
-                p, why = 0.0, f"judgement unavailable: {type(e).__name__}"
-            obs["judgement_p"] = p
-            if p >= self.judgement_hold_at:
-                reasons.append(f"judgement: {why} (p={p:.2f})")
+                obs["judgement_p"] = p
+                if p >= self.judgement_hold_at:
+                    reasons.append(f"judgement: {why} (p={p:.2f})")
+            except Exception:
+                pass
         control = supervise_step(obs)
         if any(r.startswith(("order needs", "estimated ES")) for r in reasons):
             control = max(control, Control.TIGHTEN, key=[Control.CONTINUE, Control.TIGHTEN, Control.REVIEW, Control.SUSPEND_NEW_RISK].index)
@@ -374,14 +467,28 @@ class AdmissionController:
         return Decision.ALLOW, control, reasons
 
     def _observe_allowed(self, req: ActionRequest, ctx: C.OrderContext) -> None:
-        if self.herding is not None:
+        """Queue what the model checks must learn from this order. Each part is retried until it works, and is told once."""
+        def herd():
             root = None
             if req.intent is not None and req.intent.evidence and self.evidence is not None:
                 roots = sorted(self.evidence._roots(req.intent.evidence[0]))
                 root = roots[0] if roots else None
             self.herding.observe(req.agent, req.symbol, req.side, ctx.notional, root)
+        signed = ctx.notional if self._adds_risk(self.ledger.state, req) else -ctx.notional
+        if self.herding is not None:
+            self._unobserved.append(herd)
         if self.pacing is not None:
-            self.pacing.record(req.agent, ctx.notional if self._adds_risk(self.ledger.state, req) else -ctx.notional)
+            self._unobserved.append(lambda: self.pacing.record(req.agent, signed))
+
+    def _observe_pending(self) -> str | None:
+        """Tell the model checks what they missed. While that fails, new risk waits; it clears by itself once it works again."""
+        while self._unobserved:
+            try:
+                self._unobserved[0]()
+            except Exception as e:
+                return f"model observation unavailable: {type(e).__name__}: {e}"
+            self._unobserved.pop(0)
+        return None
 
     def _certificate(self, req: ActionRequest, contract: C.AutonomyContract, oid: str, rid: str, now: float, *,
                      reduces: bool = False) -> DecisionCertificate | None:
@@ -439,15 +546,21 @@ class AdmissionController:
     def reconcile(self, broker_orders: list[dict], broker_positions: dict[str, float] | None, *, complete: bool = False) -> list[dict]:
         """Bring the ledger in line with the broker, settle the escrow, and re-measure filled risk with Euler allocation."""
         with self.ledger.lock:
+            self._reconciliation_incomplete = True
             events = reconcile_events(self.ledger.state, broker_orders, broker_positions, complete=complete)
             for ev in events:
                 if ev["kind"] == "transition" and Lifecycle(ev["to"]) in (L.FILLED, L.CANCELED, L.REJECTED):
-                    self.on_terminal(ev["order_id"], Lifecycle(ev["to"]), float(ev.get("filled", self.ledger.state.working[ev["order_id"]].filled)))
+                    self.on_terminal(ev["order_id"], Lifecycle(ev["to"]),
+                                     float(ev.get("filled", self.ledger.state.working[ev["order_id"]].filled)))
                 elif ev["kind"] == "release":
                     continue                                   # on_terminal released it
                 else:
                     self.ledger.append(ev)
             self.rebase()
+            unknown = any(ev.get("note") == "unknown_broker_order" for ev in events)
+            self._reconciliation_incomplete = not complete or unknown
+            self._reconciliation_problem = "the broker reported an unknown order this ledger never admitted" if unknown else \
+                                           "the last reconciliation did not complete"
             return events
 
     def rebase(self) -> None:

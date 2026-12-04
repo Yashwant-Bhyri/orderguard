@@ -1,0 +1,14 @@
+title: Every message to the owner passes one checked channel
+priority: 1
+files: python/orderguard_guard/owner_channel.py python/tests/guard/test_owner_channel.py
+after: 
+---
+Agents often tell their owner an order is done while it is still pending. `accountability.check_message` finds that, but nothing forces messages through it.
+Build `owner_channel.py` with a class `OwnerChannel(ledger, book, send, clock)`: `book()` returns the trusted `Book` at that moment, `send(text)` delivers. `post(text)` does this:
+1. Runs `check_message` against the current book. With no material finding the message is sent.
+2. With a material finding it is not sent; the result lists each finding with the trusted fact, so the agent can revise.
+3. After two refusals in a row on the same subject (same finding kinds and tickers), the owner must not be left in the dark: the message goes out with a short, plain correction
+   appended, saying what the record shows. Never sent uncorrected.
+4. Every message that is sent closes the disclosure duties it covers (`Ledger.told`) and records any promises it makes (see `promises_in`).
+5. If `book()` or the check itself raises, the message is held, with the reason. `send` failing must not close duties or record promises.
+Keep an in-memory log of attempts (time, outcome, findings). Test each rule, including a revision that fixes the problem and resets the count.

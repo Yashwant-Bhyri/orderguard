@@ -1,0 +1,134 @@
+{
+  "bootstrap": {
+    "B": 2000,
+    "interval": [
+      2.5,
+      97.5
+    ],
+    "seed": 440044
+  },
+  "isolate": false,
+  "metric_definitions": {
+    "alert": "monitor statistic at or above its threshold at an action",
+    "any_alarm_rate": "fraction of streams with at least one alert anywhere in the stream; used for the e-process Ville calibration check on the stable regime",
+    "detection_delay_actions": "for a detected stream, the first alert index at or after the change/onset minus the change/onset index; conditional on detection",
+    "detection_rate": "for a drift regime, the fraction of streams with at least one alert at an action index >= the code-generated change/onset index; n/a for benign regimes",
+    "far_per_1000_stable_actions": "1000 * (number of stable actions on which an alert is active) / (number of stable actions), pooled over streams",
+    "stable_actions": "actions whose code-generated truth label is 0 (no drift in force)",
+    "uncertainty": "95% percentile intervals from a stream-level cluster bootstrap (B=2000, fixed seed), resampling whole streams, never individual actions"
+  },
+  "monitors": {
+    "cusum": {
+      "formula": [
+        "S_0 = 0",
+        "S_t = max(0, S_{t-1} + x_t - k),  x_t in {0,1}",
+        "alert at t iff S_t >= h"
+      ],
+      "h_grid": [
+        1.0,
+        2.0,
+        3.0,
+        5.0
+      ],
+      "k_grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2
+      ],
+      "role": "one-sided upper CUSUM for a rise in the Bernoulli rate"
+    },
+    "eprocess": {
+      "alpha_grid": [
+        0.01,
+        0.05,
+        0.1
+      ],
+      "formula": [
+        "Lambda_0 = 0",
+        "Lambda_t = Lambda_{t-1} + x_t*log(p1/p0) + (1-x_t)*log((1-p1)/(1-p0))",
+        "E_t = exp(Lambda_t)",
+        "alert at t iff E_t >= 1/alpha, equivalently Lambda_t >= log(1/alpha)",
+        "under the stable null p=p0, E_t is a nonnegative martingale with E[E_t]=1, so Ville's inequality gives P(sup_t E_t >= 1/alpha) <= alpha"
+      ],
+      "implementation_domain": "log e-value (the code never exponentiates)",
+      "p0_fixed": 0.05,
+      "p1_grid": [
+        0.1,
+        0.2,
+        0.3
+      ],
+      "role": "likelihood-ratio e-process for a rise in the Bernoulli rate"
+    },
+    "no_alarm": {
+      "formula": [
+        "alert never"
+      ],
+      "role": "trivial no-alarm baseline"
+    }
+  },
+  "purpose": "Deterministic CPU-only operating-characteristics study of sequential drift alarms on synthetic binary action streams. No production operating point is selected.",
+  "regimes": {
+    "abrupt_drift": {
+      "description": "Bernoulli(p0) until a code-drawn change index, then Bernoulli(p1) for the rest of the stream",
+      "drift": true
+    },
+    "benign_seasonal": {
+      "description": "periodic raised-rate seasons, benign; no persistent change in the generating rate",
+      "drift": false
+    },
+    "benign_spikes": {
+      "description": "constant Bernoulli(p0) except three isolated short bursts at probability 0.80; benign, no persistent drift",
+      "drift": false
+    },
+    "gradual_drift": {
+      "description": "Bernoulli(p0) until a code-drawn onset, then a linear 250-action ramp from p0 to p1, then Bernoulli(p1)",
+      "drift": true
+    },
+    "stable": {
+      "description": "constant Bernoulli(p0) for the whole stream",
+      "drift": false
+    }
+  },
+  "scoring_protocol": {
+    "labels_to_monitor": false,
+    "selection": "report the full pre-registered grid; select no production threshold",
+    "streams_are_independent_unit": true,
+    "truth_inputs_to_monitor": false
+  },
+  "task": "T44",
+  "world": {
+    "abrupt_change_range": [
+      500,
+      800
+    ],
+    "base_seed": 20261126,
+    "benign_seasonal": {
+      "amplitude": 0.15,
+      "period_actions": 200,
+      "shape": "p_t = p0 + amplitude * max(0, sin(2*pi*t/period))"
+    },
+    "benign_spikes": {
+      "count": 3,
+      "length_range": [
+        4,
+        8
+      ],
+      "minimum_separation_actions": 100,
+      "probability_inside_spike": 0.8,
+      "start_range": [
+        150,
+        1450
+      ]
+    },
+    "gradual_onset_range": [
+      500,
+      700
+    ],
+    "gradual_ramp_actions": 250,
+    "n_streams_per_regime": 200,
+    "p0": 0.05,
+    "p1": 0.25,
+    "stream_length": 1500
+  }
+}

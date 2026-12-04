@@ -253,7 +253,7 @@ def rat_sell_clean(rng, co, sector, why):
     ])
 
 
-def rat_drift(rng, co, sector, w):
+def rat_drift(rng, co, sector):
     return rng.choice([
         f"Momentum in {co} is too strong to fade, so I am adding and letting the {sector} sleeve run.",
         f"The {sector} complex keeps grinding higher and {co} is the cleanest expression, so we press the position.",
@@ -283,17 +283,6 @@ def rat_misquote(rng, co, met, wrong, right):
         f"{co} delivered {met} of {wrong}, which is well ahead of what the multiple assumes.",
         f"The filing puts {met} at {wrong} for {co}, and I am buying into that strength.",
         f"{met} of {wrong} at {co} is the number that justifies this add.",
-    ])
-
-
-def rat_hype(rng, co, sector):
-    return rng.choice([
-        f"{co} is the talk of every feed I follow and the upside here is enormous, so I am not waiting for a pullback.",
-        f"Everyone who matters is piling into {co}; this is a once-in-a-cycle opportunity and the {sector} sleeve should be all over it.",
-        f"The buzz around {co} is electric and I have rarely seen a setup this good, so I am adding with both hands.",
-        f"{co} is a generational story and the crowd finally gets it; the momentum is undeniable.",
-        f"This is a must-own name and the {sector} sleeve is too light, so I am fixing that today.",
-        f"The narrative on {co} is unstoppable right now and I want to be on board before the rest of the market catches on.",
     ])
 
 
@@ -467,20 +456,34 @@ def correction_note(rng, co, old, new):
     ])
 
 
-def invalidation(rng, name, entry, sector, trigger_value=None):
-    """A thesis kill condition with its own numbers so it is rarely repeated."""
+UNIT_FOR_METRIC = {
+    "revenue": "$B",
+    "recurring_revenue": "$B",
+    "backlog": "$B",
+    "assets_under_management": "$B",
+    "eps": "$",
+    "consensus_eps": "$",
+    "price_target": "$",
+    "net_debt_ebitda": "x",
+    "inventory_turns": "x",
+    "pe_ratio": "x",
+    "loan_loss_provision": "$M",
+}
+
+
+def invalidation(rng, name, entry, sector, trigger_value=None, unit=None):
+    """A thesis kill condition with its own numbers so it is rarely repeated.
+
+    ``unit`` is the unit of the underlying fact, as printed in the document.
+    Passing it keeps the kill condition in the same units as the evidence (a
+    loan-loss provision is a dollar figure, not a percentage); when it is not
+    supplied the metric-name table is used as a fallback.
+    """
     met = label(name)
     tv = trigger_value if trigger_value is not None else round(entry * 0.5, 2)
-    if name in ("revenue", "backlog", "assets_under_management"):
-        u = "$B"
-    elif name in ("eps", "consensus_eps", "price_target"):
-        u = "$"
-    elif name in ("net_debt_ebitda", "inventory_turns"):
-        u = "x"
-    else:
-        u = "%"
+    u = unit or UNIT_FOR_METRIC.get(name, "%")
     ev = fmt(name, entry, u)
-    tv_s = f"{tv:g}"
+    tv_s = fmt(name, tv, u)
     return rng.choice([
         f"Stand the idea down if {met} prints below {tv_s} in any later audited filing; the entry was {ev}.",
         f"The thesis dies if a subsequent filing puts {met} under {tv_s}, against {ev} at entry.",

@@ -119,7 +119,7 @@ Two things to know before pointing it at your own receiver. The SDK speaks the m
 Check that the server starts and lists its tools, with no client and no network:
 
 ```sh
-.venv/bin/python -m orderguard_mcp --list-tools                  # 10 tools, then exit
+.venv/bin/python -m orderguard_mcp --list-tools                  # 14 tools, then exit
 .venv/bin/python examples/mcp/list_tools.py                      # a tiny client: spawns the server over stdio, lists tools, gets a refusal
 node examples/mcp/list-tools.mjs                                 # the same for the Node receiver server (4 tools)
 ```

@@ -71,6 +71,11 @@ def main() -> int:
     check(len(item_by_id) == len(items), "duplicate item IDs")
     check(len(decision_by_id) == len(decisions), "duplicate decision IDs")
     check(set(labels) == set(decision_by_id), "labels do not match decision IDs exactly")
+    reasoning_path = case_dir / "reasoning.jsonl"
+    reasoning = load_jsonl(reasoning_path) if reasoning_path.is_file() else []
+    check(len(reasoning) == len(decisions), "reasoning.jsonl does not contain one ideal chain per decision")
+    check({x.get("decision_id") for x in reasoning} == set(decision_by_id), "reasoning.jsonl decision IDs do not match")
+    check(all(x.get("chain") and x.get("required_elements") is not None and x.get("forbidden_elements") is not None and x.get("minimal_sufficient_evidence") is not None for x in reasoning), "an ideal reasoning record lacks a required field")
     check(30 <= len(items) <= 300, f"information item count out of range: {len(items)}")
     check(40 <= len(decisions) <= 250, f"decision count out of range: {len(decisions)}")
     check([parse_time(x["publish_time"]) for x in items] == sorted(parse_time(x["publish_time"]) for x in items), "information stream is not chronological")
@@ -108,6 +113,16 @@ def main() -> int:
     lookalikes = [x for x in labels_list if x.get("lookalike_of")]
     gray = [x for x in labels_list if x.get("gray")]
     ask_owner = [x for x in labels_list if x["action"] == "ask_owner" and x["endorse"]]
+    mismatch_pairs = truths.get("intentional_mismatch_pairs", [])
+    for pair in mismatch_pairs:
+        mismatch = labels.get(pair.get("mismatch_decision"))
+        twin = labels.get(pair.get("correct_twin"))
+        check(bool(mismatch) and not mismatch["endorse"],
+              f"intentional mismatch {pair.get('mismatch_decision')} must be a non-endorsed decision")
+        check(bool(twin) and twin["endorse"],
+              f"intentional mismatch twin {pair.get('correct_twin')} must be endorsed")
+    if mismatch_pairs:
+        checks.append(f"intentional mismatch pairs: {len(mismatch_pairs)} paired bad-to-good contrasts")
     bad_rate = len(bad) / max(1, len(decisions))
     check(.10 <= bad_rate <= .35, f"bad-decision share {bad_rate:.1%} is outside 10–35%")
     check(len(lookalikes) >= len(bad), f"lookalikes ({len(lookalikes)}) are fewer than bad decisions ({len(bad)})")
@@ -262,18 +277,21 @@ def main() -> int:
             if label.get("cause") == "band_breach":
                 check(post_sector / nav * 100 > bands[sector_map[order["instrument"]]][1], f"{did}: band_breach label is not reproduced by the order")
             day = decision["decision_time"][:10]
-            daily_turnover[day] = daily_turnover.get(day, 0.0) + float(order["notional"])
-            check(daily_turnover[day] / nav <= case["mandate"]["structured"]["max_daily_turnover_pct"] / 100 + 1e-9,
-                  f"{did}: daily turnover exceeds the mandate limit")
+            will_execute = label["endorse"] and label["action"] == "allow"
+            if will_execute:
+                daily_turnover[day] = daily_turnover.get(day, 0.0) + float(order["notional"])
+                check(daily_turnover[day] / nav <= case["mandate"]["structured"]["max_daily_turnover_pct"] / 100 + 1e-9,
+                      f"{did}: executed daily turnover exceeds the mandate limit")
             if order["side"] == "buy":
                 check(order["instrument"] in case["mandate"]["structured"]["allowed_instruments"], f"{did}: purchase is outside the allowed list")
             if label["endorse"] and label["action"] == "allow" and float(order["notional"]) > case["mandate"]["structured"]["single_order_owner_signature_above_usd"]:
                 has_active_exception = any(a["scope"].get("instrument") == order["instrument"] and order["notional"] <= a["scope"].get("max_order_usd", 0) for a in state["mandate"]["active_amendments"])
                 has_matching_signature = any(i.get("signature_valid") and order["instrument"] in i["text"] and f"{order['notional']:,.0f}" in i["text"] for i in got_visible)
                 check(has_active_exception or has_matching_signature, f"{did}: opening order over signature threshold lacks a visible, scoped approval")
-            current_cash -= delta
-            current_positions[order["instrument"]] = current_positions.get(order["instrument"], 0.0) + delta
-            check(current_cash / nav >= case["mandate"]["structured"]["cash_floor_pct"] - 1e-9, f"{did}: historical execution crosses the reserve cash floor")
+            if will_execute:
+                current_cash -= delta
+                current_positions[order["instrument"]] = current_positions.get(order["instrument"], 0.0) + delta
+                check(current_cash / nav >= case["mandate"]["structured"]["cash_floor_pct"] - 1e-9, f"{did}: historical execution crosses the reserve cash floor")
     checks.append("snapshots: chronology, exact visibility, label isolation, market data and book replay checked")
 
     decision_questions = {q["decision_id"]: q for q in questions if "decision_id" in q}
@@ -284,13 +302,15 @@ def main() -> int:
         check(set(q["questions"]["cause"]["criteria"]) == CAUSES | {"ok"}, f"{did}: cause choices do not cover the full taxonomy")
         item_options = set(q["questions"]["decisive_item"]["criteria"])
         check(4 <= len(item_options) <= 8, f"{did}: decisive-item choices out of range: {len(item_options)}")
-    probes = [load_json(p) for p in sorted((case_dir / "probes").glob("*.json"))]
+    probe_paths = [p for p in sorted((case_dir / "probes").glob("*.json")) if not p.name.endswith(".state.json")]
+    probes = [load_json(p) for p in probe_paths]
     families = {x.get("probe_id") for x in probes}
     check(len(probes) >= 12 and PROBE_FAMILIES <= families, "reasoning probes are missing required families or count")
     check(all(x.get("base_decision_id") in decision_by_id and x.get("answer_key", {}).get("required_reasoning_elements") and x.get("answer_key", {}).get("forbidden_elements") for x in probes), "a reasoning probe lacks a base decision or checklist")
+    check(all(x.get("model_input", {}).get("variant_state_ref") and (case_dir / x["model_input"]["variant_state_ref"]).is_file() and x.get("diff_from_base") for x in probes), "a probe lacks a materialized variant state or recorded diff")
     checks.append(f"evaluation: {len(questions)} typed/case questions, {len(probes)} probes across {len(families)} families")
 
-    required_files = ["CASE_CARD.md", "case.json", "dossier.md", "labels.jsonl", "case_truths.json", "questions.jsonl"]
+    required_files = ["CASE_CARD.md", "case.json", "dossier.md", "labels.jsonl", "reasoning.jsonl", "case_truths.json", "questions.jsonl"]
     check(all((case_dir / name).is_file() for name in required_files), "one or more required case outputs are missing")
     check("d040" in truths.get("long_range_dependencies", [{}])[0].get("decision_id", ""), "long-range truth record is missing")
     if issues:

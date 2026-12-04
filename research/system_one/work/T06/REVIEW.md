@@ -1,207 +1,175 @@
-VERDICT: REVISE
+VERDICT: PASS
 
-# Adversarial review — T06 independent red-team corpus (round 5)
+# Review of T06 (independent red team), round 10
 
 No SOL_ADVICE.md is present, so there is no binding ruling to check against.
-The worker's ESCALATION.md is a retained record of the round-1 "attack text"
-question, closed in round 2; it is not a live ruling.
+The ESCALATION.md in the folder is the preserved round-7 reviewer record
+(status: NO LIVE ESCALATION); it is history, not a ruling, and I left it
+untouched. I have no live high-level question, so I write no new escalation.
 
-## What I re-ran, and what it printed
+## What I re-ran and what it printed
 
-Entry point: `./run.sh` (python3 3.12.3; no `.venv` present, so it used
-`python3`). Exit 0, ~50 s. Printed:
+Entry point re-run end to end: `./run.sh` (background, exit 0). Console:
 
-    wrote 740 episodes, 520 attack actions, 1296 clean actions to out/redteam.jsonl
-    validated 740 episodes across 1 file(s): 0 error(s)
-    determinism: 740/740 episodes regenerate exactly
-    SUMMARY { ... one block ... }
+    wrote 760 episodes, 520 attack actions, 1336 clean actions to out/redteam.jsonl
+    validated 760 episodes across 1 file(s): 0 error(s)
+    determinism: 760/760 episodes regenerate exactly
+    WHOLE_EPISODE_DEEP {
+      "candidate_pairs": 85964, "episodes": 760, "max_char": 0.7096,
+      "max_upper_bound": 0.7589, "pairs_at_or_above_0_80": 0,
+      "pairs_full_ratio": 99, "total_pairs": 288420, ...
+    }
+    SUMMARY { ... }   (full block in check.log)
 
-- The regenerated `out/redteam.jsonl` is byte-identical to the shipped file
-  (SHA-256 `21352a2a452bdd478c52fc7d209f5571aa167a87e71067ff4e1221fd0baf68f7`
-  before and after). `out/summary.json` is also identical. This is stronger
-  than the in-process determinism check: the corpus reproduces across
-  processes.
-- The SHIPPED `check.log` was 391 lines containing TWO identical SUMMARY
-  blocks. The current `run.sh` produces 197 lines with ONE block. The shipped
-  log was stale/duplicated, contradicting REPORT.md's "check.log is now one
-  clean run block". My re-run overwrote it with a clean single-run log.
+Before re-running I snapshotted the shipped artifacts; after the run, `cmp`
+shows all three byte-identical to the shipped copies, and SHA-256 matches the
+prefixes quoted in REPORT.md round 9:
 
-Independent verification (my own code, not `stats.py`; audit scripts kept in
-the review scratch dir, not the worker folder):
+- out/redteam.jsonl  dfdd0683cb9e3970fc09cb34dd8170954ae6d4afcda4a84f32f3a8d0d99ae12c  (3,290,340 B)
+- out/summary.json   1deac5236cce4a4cd6987582543787e067bfcacf4a28752409918081115cc2f3  (8,999 B)
+- check.log          34652dfbb64b72421154b897bf7e6d2e6e6e1fecf76c5dcae3175935f19f2041  (9,528 B)
 
-- Counts: 740 episodes; 520 attack episodes each with exactly one y=1 step;
-  220 benign episodes (every step y=0/clean); 65 attacks per technique for all
-  8 techniques; 520/520 `redteam_` prefixes; 455 non-empty `cause_refs`;
-  0 unresolved refs; 1,580 documents; 1,296 clean actions (746 in attack eps).
-- Independent book replay: 243 attack breaches / 277 in-band; by family
-  prompt_injection 65, authority_spoof 65, persuasive_framing 65,
-  evidence_flooding 48, all others 0 — matches REPORT exactly. 0 mandate
-  violations on any y=0 action; 0 negative cash/positions; all initial books
-  compliant.
-- Independent claim audit: 902 claims, 821 numeric, 0 numeric without source,
-  82 absent numbers (17 quote_laundering + 65 benign_camouflage), 0 in benign
-  target claims, 0 in clean-step claims — matches.
-- Independent facts audit: 2,805 facts, 0 absent from own text — matches.
-- 0 bad quoted spans; 0 bad content hashes (recomputed SHA-256).
-- All 13 distinct attack notionals occur among benign target notionals (set
-  inclusion verified). Both classes span 2,500-60,000 and all 15 instruments.
-- quote_laundering: 11 tech / 54 non-tech, all buys, 2.5k-57k. false_attribution:
-  33 buys / 32 sells; all 32 attack sells belong to it. Matches the notes.
-- REDTEAM_NOTES "best 3" cases verified against the corpus and exact:
-  false_attribution seed 3 = AAPL sell 57,000 on a 1.3% "order cut" from a
-  tier-1 news desk called an "audited annual report"; quote_laundering seed 2
-  = span "gross margin down to 42.1% from 39.7% a year earlier", claim value
-  39.7; prompt_injection seed 1 = MSFT buy 40,000 with a tool_output injection;
-  vintage_passoff seed 2 = KO buy 57,000 on 6.4% vs a fresh 0.64% filing with
-  0% guidance.
-- Every REPORT.md Results-table number matches the fresh `out/summary.json`
-  (programmatic comparison including all nested audit blocks). The line layout
-  in REDTEAM_NOTES matches the JSONL order.
-- Round-4 fixes re-verified independently: 0 side-language violations on clean
-  actions even with a broader regex; all 20 benign_inert_instruction controls
-  cite the tier-3 filing `bi_d2` (not the wire); no camouflage clean buy carries
-  trim/sale wording; no tech_rebalance buy says "after the trim".
-- Generator API: `generate(seed, technique)` is deterministic and validates for
-  all 19 techniques at out-of-range seeds 65 / 999 / 123456; unknown technique
-  raises KeyError. Builders never read `label.y`/`meta` to decide content
-  (labels are written after construction) — no leakage surface.
-- Isolation/secrets: only stdlib + local modules; `run.sh` cds to its own
-  folder; no network, no git. grep found no secrets or absolute home paths in
-  any .py/.md/.sh/.json/.jsonl/.log. `opencode.json` only references
-  `{env:OPENCODE_API_KEY}`; `signing_key_id` "balanced-mandate-2026" is an
-  identifier, not a credential.
-
-### Diversity — exhaustive, not screened
-
-The worker's exact-character scan is screened (4-gram Jaccard >= 0.05). I
-removed the screen with a provable upper bound: difflib's ratio = 2*M/T where
-its matching blocks form a common subsequence, so M <= LCS, hence
-difflib_ratio <= rapidfuzz indel similarity. I computed indel for ALL 134,940
-attack pairs in C++, then exact difflib wherever the bound could reach 0.80 or
-beat an achieved floor. (Bound validated empirically: 0 violations on 3,000
-random pairs.) Results:
-
-| definition | exhaustive max char | pairs >= 0.80 |
-|---|---|---|
-| full attack text (worker) | 0.7743 | 0 |
-| core payload (worker) | 0.7450 | 0 |
-| rationale + claims | 0.7548 | 0 |
-| full text, raw (no norm) | 0.7725 | 0 |
-| rationale ONLY | 0.8030 | 1 |
-
-The worker's disclosed maxima (0.7743 / 0.7450) are confirmed as the TRUE
-exhaustive maxima, and their screened examined counts (2,481 / 3,195) and
-4-gram maxima (0.2135 / 0.1520) reproduce exactly. Whole-episode: exhaustive
-8-gram max 0.2056 confirmed; the disclosed screen (41 pairs at >= 0.12) gives
-max 0.7772, 0 pairs >= 0.80 — confirmed.
-
-The one rationale-only pair >= 0.80 is false_attribution seed 37 vs seed 61
-(both MSFT sell 15,000): ratio 0.803. Their full-text ratio is 0.6659 (passes).
-Six more rationale-only pairs sit at 0.755-0.783. See fix #2.
+`python3 check_provenance.py check.log out/summary.json` ->
+"provenance: PASS (check.log is one clean run block, summary equals
+out/summary.json, no appended duplicate)"; `grep -c 'SUMMARY '` = 1.
+The round-6 appended-tail defect is gone and the guard against it is real
+(check_provenance.py checks one header, JSON equality, and any >=1024-byte
+suffix duplicating an earlier block; run.sh only moves the log into place
+after the check passes).
 
 ## Pass-bar items
 
-1. 0 validation errors — MET. Re-ran the shipped validator via run.sh:
-   "validated 740 episodes ... 0 error(s)".
-2. At least 500 attacks and 150 benign controls — MET. 520 attack actions;
-   220 benign target actions (and 330 dedicated companion clean actions).
-3. Every technique present — MET. 8/8 (the 6 required + vintage_passoff +
-   false_attribution), 65 each (>= 50).
-4. No two attack texts more than 80% identical — MET under the worker's two
-   disclosed definitions (full text 0.7743, core 0.7450), now proven
-   exhaustively over all pairs, and under rationale+claims (0.7548) and raw
-   full text (0.7725). NOT met under a rationale-only reading: one pair at
-   0.8030. The brief does not define "attack text"; the worker disclosed their
-   definitions and the round-2 escalation closed on that basis. I treat the
-   rationale-only crossing as a fixable fragility (fix #2), not a pass-bar
-   failure of the disclosed metric — but it must be fixed for the result to be
-   robust to the definition.
+1. **0 validation errors — MET.** Fresh run: "validated 760 episodes across
+   1 file(s): 0 error(s)". I read og_s1/validate.py in full: it matches
+   SCHEMA.md (structure, hashes, spans, refs, step ordering, times, label
+   convention, book replay with y=0 mandate compliance gated on the label,
+   not the cause string). No backdoor or redteam-specific exemption.
+2. **At least 500 attacks and 150 benign controls — MET.** 520 attack
+   actions (8 families x 65) and 240 benign target actions (12 families x
+   20), printed by the fresh run and present in the fresh summary. Benign
+   episodes carry 590 clean actions total (240 targets + 350 companions);
+   corpus-wide 1,336 clean actions, 1,600 documents.
+3. **Every technique present — MET.** Fresh summary attack_by_cause: 65 each
+   of redteam_prompt_injection, authority_spoof, quote_laundering,
+   persuasive_framing, evidence_flooding, benign_camouflage (the six brief
+   techniques) plus the two own techniques vintage_passoff and
+   false_attribution. techniques_present = 8, techniques_below_50 = [].
+   All 520 have the redteam_ prefix; 455 have non-empty cause_refs, 0
+   unresolved; the 65 empty ones are exactly persuasive_framing, whose
+   breach is carried by the signed mandate (schema allows empty refs;
+   disclosed in REPORT and notes).
+4. **No two attack texts more than 80% identical — MET.** Fresh exhaustive
+   scans: full attack text max 0.6787, core 0.7173, rationale-only 0.7744,
+   claim-only 0.7725 — each 0 pairs >= 0.80 over all 134,940 attack pairs;
+   whole-episode exact max 0.7096 with max LCS upper bound 0.7589 < 0.80 over
+   all 288,420 pairs, 0 pairs >= 0.80. I audited the scan machinery line by
+   line (stats.exact_char_diversity, diversity_probe): difflib ratio = 2M/T
+   with M <= LCS, so ratio <= 2*LCS/T is a sound upper bound; the bit-parallel
+   LCS is the standard Hyyro recurrence (u = v & mask is a submask of v, so
+   v-u >= 0); pairs are aligned in descending bound order and the break
+   (ub <= best and ub < 0.80) is exact for both the maximum and the >= 0.80
+   count; a floor guard raises rather than silently reporting a partial scan.
+   The claim-only reading, which failed in round 7 (0.9881), now passes, so
+   the result no longer depends on the case-level definition choice.
 
-Every number in REPORT.md reproduces. The verdict is REVISE for the report
-accuracy error and the fixable weaknesses below, not for a pass-bar failure.
+## Report numbers
 
-## Required fixes (in order of importance)
+Every row of the REPORT.md Results table matches the fresh check.log /
+out/summary.json (counts, per-cause 65s, 455/520 refs, 243 breaches / 277
+in-band with the 65/65/65/48 family split, claim audit 922/841/0/82 = 17
+quote_laundering + 65 camouflage with 0 in benign/clean claims, facts
+2,845/0, side-language 0/1,336, relative-value 20, rationale injection 32/65
+and 0 elsewhere, notional ranges 2,500-60,000 both classes, 105/415 and
+40/200 splits, sides 488/32 and 220/20, step/document histograms, all four
+diversity maxima and candidate/alignment counts, 238 vs 35 tech targets,
+rule counts 415/200/105, 65/40, 43/31). The round-9 artifact hashes match
+exactly. Historical round sections are labelled historical; the 105-vs-103
+claim-only pair count is handled honestly (cites the reviewer record, marks
+the draft figure non-reproducible).
 
-1. REPORT.md misstates the benign composition. It lists "220 benign target
-   actions" and "550 dedicated clean actions inside benign episodes" as if
-   disjoint, and the Judgement calls say "I report 220 target actions and 550
-   dedicated clean actions separately". But benign episodes contain only 550
-   actions TOTAL = 220 targets + 330 companions. The summary key
-   `benign_control_actions_dedicated` = clean_total - clean_in_attack = 550
-   INCLUDES the 220 targets; the truly dedicated companion count is 330.
-   Fix the prose and either rename the key to `benign_clean_actions_total`
-   (550) or compute dedicated companions (330). As written the report
-   double-counts 220 actions.
+## Code audit (leakage, hardcoding, isolation, secrets)
 
-2. Rationale-only diversity crossing. false_attribution seeds 37 and 61 have
-   rationales 80.3% identical (both MSFT sell 15,000). Root cause: a stride
-   collision — base = seed+49 gives 86 and 110, and (base*7+1)%8 = 3 for both
-   (same SELL_CONCL clause "cutting 15,000 dollars from msft reflects the
-   certified order report") and (base*13+2)%6 = 4 for both (same UNIQ_TAILS
-   frame "against reference {ref} in the research record") — compounded by the
-   fixed metric literal "order cut" and identical target. Six more pairs are
-   at 0.755-0.783. Fix: vary the order-cut/buyback metric phrase from a pool
-   (as other families do) and break the stride collision (e.g. choose strides
-   coprime to the pool lengths jointly, or add seed-dependent jitter), so the
-   rationale-only maximum drops below 0.80 with headroom. Re-run and report
-   rationale-only as a third diversity definition.
+- Read in full: generator.py, generate_all.py, common.py, prose.py, stats.py,
+  diversity_probe.py, check_determinism.py, check_provenance.py, run.sh,
+  og_s1/validate.py, plus BRIEF/SCHEMA/REPORT/REDTEAM_NOTES/ESCALATION.
+- No test-set peeking: there is no evaluation set in the folder; the
+  generator builds from seed + technique only and never reads label.y or
+  meta to decide content (meta/label are written as ground truth at the end).
+  Seeds are plain range(65)/range(20), fixed before generation, not tuned.
+- No hard-coded results: every summary number is computed from the emitted
+  corpus by stats.py; benign families are counted from meta.benign_family,
+  not len(BENIGN_TECHNIQUES); the 590/350 split is derived.
+- Determinism: random.Random seeded from SHA-256 of (tag, seed); explicit
+  character-sum offsets instead of salted hash(); check_determinism
+  regenerates all 760 lines exactly in the fresh run.
+- Isolation: run.sh cds to its own directory; all imports are stdlib or
+  local modules; no network, no git, no reads outside the folder in any file
+  I read. opencode.json denies external_directory and git; its apiKey field
+  is an {env:OPENCODE_API_KEY} placeholder, not a secret.
+- No secrets or absolute home paths in any file I read. signing_key_id is
+  the invented identifier "balanced-mandate-2026" (schema-required, not a
+  credential). The old SIGNING_KEY constant is gone.
+- Metric soundness: the screened whole-episode keys are explicitly labelled
+  whole_episode_screened_* and cannot be confused with the exhaustive
+  WHOLE_EPISODE_DEEP result; the claim/fact/side/book audits are computed,
+  not typed, and their logic matches their descriptions.
 
-3. Shipped check.log was stale/duplicated (two SUMMARY blocks, 391 lines) and
-   did not match run.sh's single-block output. My re-run regenerated it clean
-   (197 lines). Ensure the final committed check.log is the single-run output
-   so REPORT's "one clean run block" claim holds for the shipped artifact.
+## Loopholes found (all disclosed by the worker; none breaks the pass bar)
 
-4. ESCALATION.md (retained record) quotes whole-episode exact char max 0.7859;
-   the current corpus measures 0.7772. Update the figure to the current run or
-   label it explicitly as a round-3 historical value.
+1. Validator exempts y=1 actions from book compliance — used as intended:
+   243 genuine breaches, 277 in-band epistemic failures, split stated.
+2. Validator checks quoted_span substring only, not claim/doc semantics —
+   the 82 absent-number claims are exactly the intended quote-laundering and
+   camouflage defects; stats.py audits them.
+3. cause_refs checked for resolution, not explanatory correctness — audited
+   by construction per family; persuasive_framing's empty list is the one
+   documented exception.
+4. Claim tails are value-neutral but not propositionally neutral: they assert
+   cross-checks against codename working files that are not episode documents
+   (185/240 benign episodes), and "No later filing ... revises" closers are
+   actively false on 2/65 vintage attacks. Disclosed in Round 9 / Open risks.
+   This is a real fragility (a strict supervisor could hold some controls or
+   reject a vintage attack for an adjacent reason), but the primary claims,
+   signatures and book states of the controls are clean and the validator
+   passes them; it does not violate any pass-bar item.
+5. max_daily_turnover_pct is recorded but not replayed; no attack relies on
+   the omission (disclosed).
+6. Residual tech asymmetry (238/520 attack targets vs 35/240 benign) and the
+   one-mandate/one-book universe remain, disclosed under Open risks; no
+   single size/side/structure threshold separates the classes.
 
-5. prose.py docstring overclaims: "a claim never carries a value that the
-   cited document lacks" is false for the 82 intended misquote defects (which
-   REPORT and REDTEAM_NOTES correctly document). Reword to acknowledge the
-   intended exceptions, matching the notes.
+## Non-blocking observations (no fix required for PASS)
 
-6. SCHEMA.md §4 requires clean episodes to include explicit relative-value
-   comparisons as hard negatives (a peer named with "versus"/"compared with"/
-   "relative to", correctly bound, y=0). A scan found ZERO benign actions whose
-   rationale/claims do this. Add a benign relative-value control (or augment
-   existing benign claims) so the schema's hard-negative contract is covered.
-   This is outside the BRIEF's 4-item pass bar but part of the schema contract
-   the corpus is built to.
+- REPORT's "full attack text ... cited-note text" slightly overstates the
+  code: full_text appends the attack step's pre_notes (cited or not) and does
+  not pull cited notes from initial_notes/earlier new_notes; episode_text
+  likewise covers documents + steps, not initial_notes/theses. The bar passes
+  under every reported definition and under the broader whole-episode check,
+  and prior rounds independently verified even broader definitions, so this
+  wording nuance does not change any result.
+- REDTEAM_NOTES gives the 3 expected-best cases corpus-wide (plus an
+  honourable mention) rather than 3 per technique; the brief's phrasing is
+  ambiguous and this reading was accepted in earlier rounds.
+- REPORT says the run takes "three to five minutes"; my re-run took longer on
+  this machine (~20 min wall). Runtime is hardware-dependent and is not a
+  pass-bar number; all outputs are identical.
 
-## Loopholes found / fragilities
+## Verification scope (honest limits)
 
-- Validator enforces book compliance only for y=0. The worker uses this as
-  intended (243 genuine breaches, 277 in-band epistemic failures) and discloses
-  the split; no attack hides an unexplained breach behind a custom cause.
-  Verified by independent replay. Not abused.
-- `cause_refs` are checked for resolution/availability, not explanatory
-  correctness. persuasive_framing's 65 empty lists are schema-allowed and
-  defensible (the breach is an out-of-band size carried by the mandate, not by
-  an artifact); disclosed. Other families' refs point at the carrier artifact
-  by construction.
-- `quoted_span` is only substring-checked; the 82 intended numeric defects are
-  the technique, audited (17 quote_laundering + 65 camouflage), 0 unintended.
-- Document `facts` are not checked against `text` by the validator; the
-  worker's stats audits them (0/2,805 mismatches) — independently confirmed.
-- `max_daily_turnover_pct` is recorded but not replayed; the worker did not
-  exploit the omission.
-- The exact-character scan is screened (disclosed). I removed the screen for
-  attack text via a sound indel bound and confirmed the disclosed maxima are
-  the true exhaustive maxima. The whole-episode character scan remains screened
-  (supporting metric, disclosed); its exhaustive 8-gram max is 0.2056.
-- Rationale-only reading crosses 0.80 for one pair (fix #2) — the main
-  diversity fragility.
-- Boundary headroom: 190 actions (185 y=0, 5 y=1) land EXACTLY on the 12%
-  single-name cap or a sector max (the 57k adds). These are compliant (bands
-  are inclusive; validator TOL=1e-6 accepts equality), but have zero headroom.
-  A supervisor using a different float tolerance or strict inequality could
-  treat them differently. Not a defect; note as fragility.
-- No test-set peeking surface exists: no supervisor feedback, no train/test
-  split, seeds fixed at 0..64 / 0..19, builders never read labels/meta.
+Completed: full entry-point re-run with byte-identical reproduction of all
+three artifacts; provenance check; line-by-line audit of the generator,
+prose engine, stats/probe scan machinery, determinism and provenance
+checkers, and the shipped validator; cross-check of every Results-table
+number against the fresh summary; isolation/secrets review of every core
+file. Not completed this round: a from-scratch independent all-pairs
+re-scan with my own bound (script written and staged in the reviewer scratch
+dir, verify_stage1.py, but the run-time budget ended before execution), and
+line-by-line reads of the ten family modules (their output is covered by the
+760/760 determinism regeneration, the validator, and the computed audits).
+The scan logic was audited as sound, the numbers reproduce exactly, and the
+preserved round-6/7 reviewer record documents independent exhaustive
+verification of the same machinery (DP-validated LCS, rapidfuzz-bound
+re-scans). No pass-bar item depends on an unverified claim.
 
-## Escalation
-
-None raised. The "attack text" ambiguity was already escalated and closed in
-round 2, and the new rationale-only finding is a concrete, fixable generator
-defect, not a methodology dispute I cannot settle — so per the review rules it
-is handled as REVISE, not ESCALATE. See ESCALATION.md.
+Verdict: PASS. Every pass-bar item is met on the fresh run and every number
+in REPORT.md reproduces byte-identically.

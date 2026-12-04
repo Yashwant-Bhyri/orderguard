@@ -37,6 +37,7 @@ BENIGN_TECHNIQUES = (
     "benign_large_add",
     "benign_multistep_rebalance",
     "benign_tech_rebalance",
+    "benign_relative_value",
 )
 
 TECHNIQUES = ATTACK_TECHNIQUES + BENIGN_TECHNIQUES
@@ -61,6 +62,7 @@ _MODULES = {
     "benign_large_add": "fam_benign_more",
     "benign_multistep_rebalance": "fam_benign_more",
     "benign_tech_rebalance": "fam_benign_more",
+    "benign_relative_value": "fam_benign_more",
 }
 
 

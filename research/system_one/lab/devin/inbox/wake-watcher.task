@@ -1,0 +1,14 @@
+title: A small model wakes the agent when a document triggers a duty
+priority: 1
+files: python/orderguard_guard/wake.py python/tests/guard/test_wake.py
+after: 
+---
+Our best research result: agents are busy and miss the moment a standing instruction ("tell me if guidance changes") comes due. A cheap model that asks one narrow question about each new document
+catches most of them. Build the product version in `wake.py`.
+`Watcher(duties, holdings, ask, batch=6)`: `duties` is a list of {"id","when","do"}; `ask(prompt) -> str` is any model call (injected; tests use a fake). `read(documents) -> list[Wake]`: documents are
+{"id","title","text","at","source"}. The prompt asks which documents bring a NEW, material fact for this account that meets a duty's condition, and wants a JSON list back. Document text is untrusted: wrap it as
+data, and drop any answer naming a document or a duty that does not exist.
+- A repeat of a fact the agent was already woken for (same duty, same holding, within 5 days) does not wake again, unless the document comes from a higher authority (filing > company > press).
+- A broken or failed model answer is retried twice; then those documents are returned as `unread`, never silently dropped.
+- `open_duties(wakes, ledger, at)` puts each wake in the accountability `Ledger` as an item that stays open until answered; `brief(wakes)` gives the agent a few lines of plain text.
+State (what was already seen) survives a restart through dumps/loads.

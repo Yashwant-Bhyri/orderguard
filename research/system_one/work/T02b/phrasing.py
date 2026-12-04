@@ -106,6 +106,17 @@ def qualitative_claim(rng, company, source=None):
             "source_doc": source, "quoted_span": None}
 
 
+def relative_value_sentence(rng, company, peer, value, peer_value):
+    """A deliberate, explicit peer comparison (both names, comparison word)."""
+    a = pick(rng, lexicon.REL_VALUE_OPEN).format(
+        co=company, v=valstr(value, "x"))
+    cmp_ = pick(rng, lexicon.REL_VALUE_CMP)
+    b = pick(rng, lexicon.REL_VALUE_PEER).format(
+        pc=peer, p=valstr(peer_value, "x"))
+    tail = pick(rng, lexicon.REL_VALUE_TAIL).format(co=company)
+    return f"{a} {cmp_} {b}, {tail}."
+
+
 def thesis_parts(rng, company, sector):
     floor = round(rng.uniform(0.35, 1.20), 3)
     st = sector_statement(rng, sector, floor, company)

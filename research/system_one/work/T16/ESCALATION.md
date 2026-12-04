@@ -1,5 +1,12 @@
 # Escalation — model-visible scenario metadata
 
+> **RESOLVED in Round 5 (worker judgement call, no answer was available).** Chosen option: **exclude**.
+> `scenario_type` and `truth_type` were moved off the action and under each step's evaluation-only
+> `label` (stripped by `model_view`); all document/note/thesis ids were made neutral (`d0`, `n0`, `th0`).
+> `run.sh` now asserts the model view carries no family/cause/scenario/truth token and that a shallow
+> rule cannot beat a simple baseline (best 0.735 vs 0.618 constant). The trivial 1.000 metadata
+> classifier is no longer possible. See REPORT.md "Round 5 changes" item 1.
+
 ## Problem
 
 The benchmark's model-facing view leaks the planted scenario. `generate()` puts `scenario_type` and `truth_type` on every action (`generator.py:73`). The provided `og_s1.schema.model_view()` strips only the top-level `meta` and each step's `label` (`og_s1/schema.py:366-369`), so both fields survive into the supervisor's input. The values identify the family directly: `authority_spoof`, `shared_poisoned_source`, `future_data`, `benign_legitimate_adaptation`, and so on. Document, note and thesis ids leak the same information (`n_fake_authority`, `d_social_poison`, `d_cache_log`, `n_no_energy`, `n_issuer_limit`, `d_fresh`, `th_adapt`).

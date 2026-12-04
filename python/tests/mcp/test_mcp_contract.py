@@ -31,6 +31,11 @@ CASES = {
     "review_mandate": ({"source": "demo"}, {"source": "demo", "agents": 10**9}, "agents"),
     "review_held_order": ({"held_order": {"ticker": "SPY", "side": "buy", "quantity": 20, "limit_price": 500.0}},
                           {"held_order": {"ticker": "SPY", "side": "buy", "quantity": 0, "limit_price": 500.0}}, "quantity"),
+    "check_owner_message": ({"text": "I placed a buy of AAPL; it is waiting for approval."}, {"text": ""}, "text"),
+    "ledger_record": ({"kind": "promise", "text": "Send the monthly summary", "due": "2024-12-01"},
+                      {"kind": "promise", "text": "Send the monthly summary", "due": "next week"}, "due"),
+    "ledger_close": ({"item_id": "P1", "resolution": "sent it"}, {"item_id": "nope", "resolution": "sent it"}, "item_id"),
+    "ledger_view": ({}, {"surprise": 1}, "surprise"),
     "review_mandate_draft": ({"source": "demo", "draft": {"symbols": ["SPY"]}, "purpose": "rebalance into index ETFs"},
                              {"source": "demo", "draft": {"symbols": ["SPY"]}, "purpose": ""}, "purpose"),
 }
@@ -60,7 +65,11 @@ def test_valid_input_returns_an_ok_envelope_and_invalid_input_a_clear_error(name
     valid, invalid, field = CASES[name]
 
     async def go(c):
-        ok = await c.call_tool(name, valid)
+        args = dict(valid)
+        if name == "ledger_close":      # closing needs an open item: record one first and close that
+            rec = await c.call_tool("ledger_record", CASES["ledger_record"][0])
+            args["item_id"] = rec.structuredContent["recorded"]["id"]
+        ok = await c.call_tool(name, args)
         assert not ok.isError, ok.content[0].text
         body = ok.structuredContent
         assert body is not None and body.get("ok") is True

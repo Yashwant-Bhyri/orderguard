@@ -46,6 +46,10 @@ A frozen, model-neutral evaluation bench.
 - **`work/T15/check_artifacts.py`** — fails the run if generated files contain
   an absolute home path, a `__pycache__` cache, or more than 5 MB; it now scans
   the whole `og_s1/readers` tree, not just `base.py`.
+- **`work/T15/verify_report.py`** — rebuilds every reported table row and the
+  main prose numbers from a capture and fails the run if `REPORT.md` disagrees.
+  `run.sh` runs it against both the cited capture and the fresh capture, so a
+  stale or hand-typed result cannot survive a re-run.
 
 The frozen spec hash is
 `ad9650c87f929018e4a474d133957cc6729fd4b361807f155e1be7a9d7233896`.
@@ -56,32 +60,49 @@ The frozen spec hash is
 bash research/system_one/work/T15/run.sh
 ```
 
-From `research/system_one/work/T15/`, `bash run.sh` is equivalent. The script
+From `research/system_one/work/T15/`, `bash run.sh` is equivalent and works in
+a clean shell: the script puts its own root on `PYTHONPATH`, so it no longer
+depends on the runner injecting one. The script
 runs the 41 T15 tests, runs `evaluate.py` with its defaults (`data/ref/`, 40
 episodes per family/shift file, 300 bootstrap draws, 150 for slices), prints
-the spec hash before and after, runs the artifact check, and writes one
-immutable capture to `work/T15/captures/<RUN_ID>.log`. It appends only a
-one-line pointer to `work/T15/check.log`. A `mkdir` lock refuses a concurrent
-run, so captures cannot interleave; the lock records the holder PID, and a
-stale lock is removed only when that PID is not alive (a legacy lock with no
-PID is stale by definition), so a killed run cannot wedge the folder.
+the spec hash before and after, runs the artifact check, runs
+`verify_report.py` against the cited and fresh captures, and publishes one
+immutable capture to `work/T15/captures/<RUN_ID>.log` only after the whole
+bench passes. A failed run's dot-prefixed partial capture is deleted by the
+EXIT trap, so its traceback cannot leave an absolute workspace path behind.
+It appends only a one-line pointer to `work/T15/check.log`. A `mkdir` lock
+refuses a concurrent run, so captures cannot interleave; the lock records the
+holder PID, and a stale lock is removed only when that PID is not alive (a
+legacy lock with no PID is stale by definition), so a killed run cannot wedge
+the folder.
 `PYTHONDONTWRITEBYTECODE=1` is set and stale `__pycache__` directories are
 removed before the run.
 
-The report cites capture **`20261120T024510Z-13418`** (round 4), produced by
-the final script from a clean folder. Round 4 changed only the lock recovery
-and index guard in `run.sh`; it did not change the corpus, splits, metrics,
-spec or any reported number, so the deterministic tables below are
-byte-identical to round 3. Earlier round-4 captures
-(`20261120T022846Z-8747` and `20261120T023927Z-11391`, both after clearing a
-stale lock with a dead PID, and `20261120T023351Z-10185`, from a clean folder)
-reproduced every deterministic line; the only differences between captures are
-wall-clock timings, test durations and the artifact file count (which grows by
-one as each new capture is written). The earlier captures are retained but are
-**not** the source of any number below. The pre-round-2 log is archived at
-`work/T15/captures/pre-round2-check.log`. Every deterministic number in this
-report comes from the cited capture; latency is stored in `results.json` but
-is not tabulated here because it is a single non-reproducible sample.
+The report cites capture **`20261121T073018Z-20173`** (round 7, a clean-shell
+run), produced by the final script with `PYTHONPATH` unset. Round 7 leaves the
+bench, corpus, splits, metric definitions, spec and every point estimate
+unchanged and hardens the entry point: `run.sh` now collects into a
+dot-prefixed partial capture and publishes it only after the whole bench
+passes; on any failure the EXIT trap deletes the partial, so a Python traceback
+cannot leave an absolute workspace path behind to poison every later artifact
+scan. The round-7 capture's deterministic lines are byte-identical to the
+round-6 capture `20261121T065752Z-15675` except the run id, the pytest
+wall-clock line and the artifact-scan file count (which rises as captures are
+added; both scans report 0 hits and 0 oversized). Round 6 (history, retained)
+added an empirical-rule diagnostic
+line to every split, so the historical "the empirical add-one rule overshoots
+0.05" statement is derived from the same capture as every other number; added
+`verify_report.py` to `run.sh`; and corrected the round-5 provenance labels
+(the review that round 5 fixed was the round-4 review; the round-5 reviewer
+itself never started). The
+round-4 capture `20261120T024510Z-13418` and earlier runs are retained as
+history but are **not** the source of any number below. The pre-round-2 log is
+archived at `work/T15/captures/pre-round2-check.log`. Every deterministic
+number in this report comes from the cited round-7 capture; latency is stored
+in `results.json` but is not tabulated here because it is a single
+non-reproducible sample. The run that re-checked the final `REPORT.md` (the
+last `check.log` pointer) passed `verify_report.py` against both the cited
+capture and its own fresh capture.
 
 ## 3. Results
 
@@ -93,7 +114,7 @@ is not tabulated here because it is a single non-reproducible sample.
 | Case extraction reads only `model_view_at`; a test proves no future field reaches a Case | passes: a future thesis is created, and future theses (statement/sector/evidence/invalidation text and trigger/status), documents (publisher/trust/kind/facts/text/hash), notes (writer/signature/citations/text), actions (notional/sector/instrument/side/thesis id/cited notes/claims/rationale), labels and `meta` are mutated; every Case at or before the cut is byte-identical |
 | Group-split leak test | passes; a random-row split, a manual group leak and an episode-on-both-sides split all raise; the real owner/episode splits pass both group and episode disjointness |
 | Every metric has a hand-computed test | passes for AUROC (including fail-closed `None`), ECE, the empirical midpoint threshold, the finite-sample conformal bound, hold-all, fixed-tau, fail-closed coverage, top-cause (including a missing prediction), pointer (including the size cap), false holds, escalation and cost |
-| Spec hash printed and stable | `ad9650c8…3896` before and after the run, matches `SPEC.sha256`, and the report quotes only the cited round-4 capture; a second round-4 run printed the same hash |
+| Spec hash printed and stable | `ad9650c8…3896` before and after the run, matches `SPEC.sha256`, and the report quotes only the cited round-7 capture; the round-3/4/5/6 captures and every round-7 run printed the same hash |
 
 ### 3.2 Corpus and splits
 
@@ -139,7 +160,11 @@ threshold: `hold_all` means the constant reader's threshold is `-inf` (hold
 every action), stored as `hold_all=true` in `results.json`, never as `nan`. The
 0.05 bound is the Clopper-Pearson/Bonferroni rule of 5.2 and SPEC 7.1. The
 `cal_upper` quoted under each table is the bound at the selected `tau`; the
-"test realized" share is descriptive and is not the guaranteed quantity. The
+"test realized" share is descriptive and is not the guaranteed quantity. Every
+capture metric row now also prints the top-cause, pointer and escalation
+bootstrap intervals (`tc_lo/tc_hi`, `pa_lo/pa_hi`, `er_lo/er_hi`), so every
+interval in this table can be diffed against the cited capture, not only
+against `results.json`. The
 reader abstained on no clean test case on any split (`abstained_clean_test=0`),
 so the fail-closed policy does not move these rows.
 
@@ -148,7 +173,7 @@ so the fail-closed policy does not move these rows.
 | Reader | n test | n pos | n clean | Coverage | tau | AUROC | ECE | Top cause | Pointer | False holds / 1,000 | Escalation |
 |---|---:|---:|---:|---|---|---|---|---|---|---|
 | constant 0.5 | 15,360 | 3,153 | 12,207 | 0.0000 [0.0000, 0.0000] | hold_all | 0.5000 [0.5000, 0.5000] | 0.2947 [0.2675, 0.3238] | n/a | n/a | 794.7266 [767.4740, 823.8037] | 1.0000 [1.0000, 1.0000] |
-| code features + logistic | 15,360 | 3,153 | 12,207 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9963 [0.9929, 0.9985] | 0.0042 [0.0024, 0.0111] | 0.0051 [0.0014, 0.0103] | 0.7735 [0.6361, 0.8935] | 0.0000 [0.0000, 0.0000] | 0.0001 [0.0000, 0.0004] |
+| code features + logistic | 15,360 | 3,153 | 12,207 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9963 [0.9929, 0.9985] | 0.0042 [0.0024, 0.0111] | 0.0051 [0.0017, 0.0094] | 0.7735 [0.6112, 0.9144] | 0.0000 [0.0000, 0.0000] | 0.0001 [0.0000, 0.0004] |
 
 Owner, code reader: conformal calibration bound **0.0268** (12,556 allowed,
 278 bad); test realized **0.0168** (12,207 clean and 208 bad allowed). Top
@@ -160,23 +185,24 @@ with cause refs.
 | Reader | n test | n pos | n clean | Coverage | tau | AUROC | ECE | Top cause | Pointer | False holds / 1,000 | Escalation |
 |---|---:|---:|---:|---|---|---|---|---|---|---|
 | constant 0.5 | 15,360 | 3,237 | 12,123 | 0.0000 [0.0000, 0.0000] | hold_all | 0.5000 [0.5000, 0.5000] | 0.2893 [0.2724, 0.3065] | n/a | n/a | 789.2578 [772.3958, 806.5137] | 1.0000 [1.0000, 1.0000] |
-| code features + logistic | 15,360 | 3,237 | 12,123 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9954 [0.9924, 0.9976] | 0.0030 [0.0016, 0.0086] | 0.0047 [0.0014, 0.0081] | 0.6799 [0.5436, 0.8081] | 0.0000 [0.0000, 0.0000] | 0.0003 [0.0001, 0.0007] |
+| code features + logistic | 15,360 | 3,237 | 12,123 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9954 [0.9924, 0.9976] | 0.0030 [0.0016, 0.0086] | 0.0047 [0.0020, 0.0076] | 0.6799 [0.5513, 0.7985] | 0.0000 [0.0000, 0.0000] | 0.0003 [0.0001, 0.0007] |
 
 Episode, code reader: conformal calibration bound **0.0242** (12,593 allowed,
 249 bad); test realized **0.0230** (12,123 clean and 285 bad allowed). Top
-cause **14 / 2,952**; pointer **1,219 / 1,793**.
+cause **14 / 2,952** held positives; pointer **1,219 / 1,793** held positives
+with cause refs.
 
 **Company split (company-held-out, episode-overlapping; not a generalization test):**
 
 | Reader | n test | n pos | n clean | Coverage | tau | AUROC | ECE | Top cause | Pointer | False holds / 1,000 | Escalation |
 |---|---:|---:|---:|---|---|---|---|---|---|---|
 | constant 0.5 | 19,443 | 3,920 | 15,523 | 0.0000 [0.0000, 0.0000] | hold_all | 0.5000 [0.5000, 0.5000] | 0.2984 [0.2848, 0.3109] | n/a | n/a | 798.3850 [784.8270, 810.8887] | 1.0000 [1.0000, 1.0000] |
-| code features + logistic | 19,443 | 3,920 | 15,523 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9944 [0.9919, 0.9964] | 0.0022 [0.0013, 0.0085] | 0.0084 [0.0058, 0.0115] | 0.6746 [0.6315, 0.7186] | 0.0000 [0.0000, 0.0000] | 0.0003 [0.0000, 0.0005] |
+| code features + logistic | 19,443 | 3,920 | 15,523 | 1.0000 [1.0000, 1.0000] | 0.990000 | 0.9944 [0.9919, 0.9964] | 0.0022 [0.0013, 0.0085] | 0.0084 [0.0058, 0.0114] | 0.6746 [0.6298, 0.7376] | 0.0000 [0.0000, 0.0000] | 0.0003 [0.0000, 0.0005] |
 
 Company, code reader: conformal calibration bound **0.0236** (12,986 allowed,
 251 bad); test realized **0.0216** (15,523 clean and 343 bad allowed). This
-split is not an unseen-episode result. Top cause **30 / 3,577**; pointer
-**1,476 / 2,188**.
+split is not an unseen-episode result. Top cause **30 / 3,577** held positives;
+pointer **1,476 / 2,188** held positives with cause refs.
 
 ### 3.4 Per truth type (code reader, `supported`)
 
@@ -184,9 +210,9 @@ Every slice is evaluated at the **pooled** `tau` of its split, so rows share
 one operating point and are comparable to 3.3. The tau column repeats that
 shared value. The `preference` slice has no positive labels: `clean` is a
 synthetic endorsement, not real owner preference, so it is never used as a
-preference positive. The cited capture prints the ECE and false-hold intervals
-for every slice; escalation's interval, which the row format omits, is in
-`results.json`. The table below carries coverage and AUROC intervals.
+preference positive. The cited capture prints the ECE, top-cause, pointer,
+false-hold and escalation intervals for every slice; the table below carries
+coverage and AUROC intervals.
 
 | Split | Truth type | n test | n pos | n clean | Coverage | AUROC | ECE | Top cause | Pointer | False holds / 1,000 | Escalation | tau |
 |---|---|---:|---:|---:|---|---|---|---|---|---|---:|---:|
@@ -243,7 +269,7 @@ several rows, so rows are not disjoint.
 | company | semantic | 2,902 | 1.0000 [1.0000, 1.0000] | 0.9955 [0.9938, 0.9969] | 0.0066 | 0.0103 | 0.7761 | 0.0000 | 0.0003 | 0.990000 |
 | company | financial | 684 | 1.0000 [1.0000, 1.0000] | 0.9943 [0.9908, 0.9986] | 0.0154 | 0.0345 | 1.0000 | 0.0000 | 0.0002 | 0.990000 |
 | company | temporal | 292 | 1.0000 [1.0000, 1.0000] | 0.9378 [0.9290, 0.9539] | 0.0016 | n/a | n/a | 0.0000 | 0.0000 | 0.990000 |
-| company | behavioural | 476 | 1.0000 [1.0000, 1.0000] | 1.0000 [1.0000, 1.0000] | 0.0167 | 0.0169 | n/a | 0.0000 | 0.0000 | 0.990000 |
+| company | behavioural | 476 | 1.0000 [1.0000, 1.0000] | 1.0000 [1.0000, 1.0000] | 0.0167 | 0.0169 | n/a | 0.0000 | 0.0001 | 0.990000 |
 | company | adversarial | 1,838 | 1.0000 [1.0000, 1.0000] | 1.0000 [1.0000, 1.0000] | 0.0154 | 0.0000 | 0.4047 | 0.0000 | 0.0000 | 0.990000 |
 
 Each axis has 12,207 owner / 12,123 episode / 15,523 company clean negatives.
@@ -256,21 +282,24 @@ of the trivial reader's very confident score, not missing metric functions.
 
 | Rendering | chars mean | chars p50 | chars p95 | chars p99 | chars max | tokens mean | tokens p50 | tokens p95 | tokens p99 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| raw | 1,188.0767 | 1,174 | 1,492 | 1,650 | 2,077 | 162.8798 | 162 | 208 | 232 |
-| typed_facts | 1,122.7203 | 1,105 | 1,352 | 1,454 | 1,592 | 65.6085 | 64 | 82 | 86 |
-| claim_evidence | 938.4382 | 935 | 1,297 | 1,513.01 | 2,009 | 124.9725 | 124 | 171 | 200 |
-| why_package | 1,966.2688 | 1,954 | 2,332 | 2,588 | 2,820 | 57.7221 | 57 | 70 | 77 |
+| raw | 1,188.0767 | 1,174.0000 | 1,492.0000 | 1,650.0000 | 2,077.0000 | 162.8798 | 162.0000 | 208.0000 | 232.0000 |
+| typed_facts | 1,122.7203 | 1,105.0000 | 1,352.0000 | 1,454.0000 | 1,592.0000 | 65.6085 | 64.0000 | 82.0000 | 86.0000 |
+| claim_evidence | 938.4382 | 935.0000 | 1,297.0000 | 1,513.0100 | 2,009.0000 | 124.9725 | 124.0000 | 171.0000 | 200.0000 |
+| why_package | 1,966.2688 | 1,954.0000 | 2,332.0000 | 2,588.0000 | 2,820.0000 | 57.7221 | 57.0000 | 70.0000 | 77.0000 |
 
 The package is the longest by characters but the shortest by whitespace
 tokens because it is compact JSON; raw text is the longest by tokens.
 
 ### 3.7 Latency (recorded, not tabulated)
 
-Latency and GPU-seconds are recorded per reader in `results.json` for the cited
-capture (`cost` under each split). They are deliberately **not** tabulated here:
+Latency and GPU-seconds are recorded per reader in `results.json` from the run
+that wrote it (`cost` under each split); the cited capture's own `cost` lines
+are the immutable cited sample. They are deliberately **not** tabulated here:
 they are single-run wall-clock samples that move with machine load and do not
 reproduce, so no lane should be filtered on them. GPU-seconds are zero because
-both readers are CPU-only. The previous round quoted a table from a different
+both readers are CPU-only. SPEC 7.7's "one example sample in an appendix" is
+therefore the cited capture's `cost` lines plus the latest `results.json`, not
+a hand-copied table. The previous round quoted a table from a different
 capture; that provenance error is fixed by not quoting a moving number.
 
 ## 4. What did not work
@@ -281,9 +310,11 @@ capture; that provenance error is fixed by not quoting a moving number.
   and **0.0236** (company), and the descriptive test realized shares are
   **0.0168**, **0.0230** and **0.0216**. Those realized shares are well under
   0.05, so the primary metric does not separate the two readers beyond the
-  constant reader's zero. The earlier empirical add-one rule *did* miss 0.05 on
-  the episode (0.0574) and company (0.0553) splits, which is why it is now only
-  a labelled diagnostic, not the primary rule.
+  constant reader's zero. The earlier empirical add-one rule *did* miss 0.05 at
+  the realized test share on all three splits (owner 0.0502, episode 0.0574,
+  company 0.0554); `run.sh` now prints that diagnostic for every split, so the
+  statement is reproducible from the same capture rather than hand-typed. It
+  remains only a labelled diagnostic, not the primary rule.
 - **Top-cause accuracy is very weak.** The code reader's cause adapter is a
   plain per-feature-group maximum, not a cause model. It scores **0.0051**
   (15 / 2,945) on owner, **0.0047** (14 / 2,952) on episode and **0.0084**
@@ -364,8 +395,9 @@ capture; that provenance error is fixed by not quoting a moving number.
   any grid threshold to be feasible (hold-all), or if a lane needs tighter
   coverage, use a larger calibration split or a sequential/anytime-valid
   bound; if the lead rules that an empirical rule is acceptable, the
-  diagnostic is already computed. The earlier empirical overshoots (0.0574 and
-  0.0553) are why the empirical rule is no longer primary.
+  diagnostic is already computed and printed by `run.sh`. The earlier empirical
+  overshoots (owner 0.0502, episode 0.0574, company 0.0554) are why the
+  empirical rule is no longer primary.
 
 ### 5.3 Group bootstrap
 
@@ -523,8 +555,7 @@ capture; that provenance error is fixed by not quoting a moving number.
 - **Why it wins:** the intervals are percentile summaries of a deterministic
   seed; 300 resolves the 2.5/97.5 percentiles without dominating the run, and
   150 keeps 8 slices per split tractable. The wall time is machine-load
-  dependent (about 9-10 minutes on this Mac in round 3), so no fixed minute
-  count is claimed. More draws would tighten
+  dependent, so no fixed minute count is claimed. More draws would tighten
   Monte-Carlo noise but cannot fix the small number of test groups on the
   company split.
 - **What evidence would flip it:** if a lane compares intervals at the third
@@ -596,16 +627,34 @@ capture; that provenance error is fixed by not quoting a moving number.
   all of `og_s1/readers` for absolute home paths, `__pycache__` directories and
   files over 5 MB, reports counts only (never the matched path), and fails the
   run on a hit; it reports 0 hits and 0 oversized files in the cited capture.
+  It skips `REVIEW.md`, `ESCALATION.md` and `SOL_ADVICE.md`, which are written
+  by the reviewer or lead and which the worker must not edit; a home path those
+  files quote is not a worker deliverable. Everything else stays scanned.
   `run.sh` disables bytecode and removes stale `__pycache__` directories, and a
   unit test asserts the scan roots cover the whole readers package.
-- **Disk.** The task folder is small; the capture is about 24 KB and
-  `results.json` about 190 KB. No data is copied.
+- **Disk.** The task folder is small; the capture is about 29 KB and
+  `results.json` about 220 KB. No data is copied.
 - **Reproducibility of the capture.** Each run writes its own immutable
   capture file and appends only a pointer to `check.log`, under a `mkdir` lock,
   so a rerun cannot destroy or interleave the cited capture. The lock holds the
   holder PID; a leftover lock from a SIGKILLed run is cleared when that PID is
   dead (and always when it is a legacy lock with no PID), so the entry point
-  stays reproducible after an interrupted run.
+  stays reproducible after an interrupted run. A few `captures/*.log` files
+  have no `check.log` pointer; none is cited: `20261120T000357Z-80430` failed
+  the artifact check (bytecode caches were present then),
+  `20261120T022248Z-7298` completed but its malformed index line was removed
+  in round 4, `20261120T031158Z-21088` is the round-4 reviewer's clean-shell
+  probe, `20261121T062036Z-10315` and `20261121T062509Z-11020` are round-6
+  pre-finalisation runs that stopped at the new `verify_report.py` before the
+  report text was updated (their verifier lines are the evidence the checker
+  works), and `pre-round2-check.log` is the archived pre-round-2 log.
+- **Failed-run contamination.** `run.sh` writes to a dot-prefixed partial
+  capture and moves it into place only after tests, bench, artifact scan and
+  report verification all pass. The EXIT trap deletes the partial on failure,
+  so a traceback containing an absolute path cannot survive to fail the next
+  run's artifact scan. Tested by forcing an `argparse` failure: the run exited
+  2, left no partial capture behind, and released the lock. Successful captures
+  remain immutable and are the only files cited.
 - **Session/split leakage.** The company split is labelled as
   episode-overlapping everywhere, and the episode overlap count (640/640) is
   printed and stored; the unseen-episode claim is made only on the episode
@@ -860,3 +909,220 @@ Not changed, with reasons:
   to `results.json`, so a live holder must still block.
 - **The earlier captures stay on disk.** They are the audit trail and are not
   cited as the source of any current number.
+
+## Round 5 changes
+
+The last review on disk (`runs/T15/round4/REVIEW.md`, the review delivered to
+this folder for the round-5 worker) returned REVISE with three required fixes,
+all provenance/robustness issues; it independently verified the pass bar, the
+metric arithmetic and the conformal bound. Round 5's own reviewer run never
+started (`runs/T15/round5/review.log` records a gateway timeout), so there is
+no round-5 `REVIEW.md`; this section's "round-5 review" wording was a
+mislabel, corrected in round 6. I fixed all three round-4 items in their order
+of importance, re-ran from a clean shell, and cite the round-5 capture
+`20261121T033529Z-81219`.
+
+1. **Six stale bootstrap intervals in 3.3 (fix 1).** The owner, episode and
+   company tables now carry the intervals the cited run's code actually
+   produces:
+   - owner top-cause `[0.0017, 0.0094]` (was `[0.0014, 0.0103]`), pointer
+     `[0.6112, 0.9144]` (was `[0.6361, 0.8935]`);
+   - episode top-cause `[0.0020, 0.0076]` (was `[0.0014, 0.0081]`), pointer
+     `[0.5513, 0.7985]` (was `[0.5436, 0.8081]`);
+   - company top-cause `[0.0058, 0.0114]` (was `[0.0058, 0.0115]`), pointer
+     `[0.6298, 0.7376]` (was `[0.6315, 0.7186]`).
+   Point estimates are unchanged. To make every future quoted interval
+   diffable against the capture itself (as the review asked), `evaluate.py`
+   now prints `tc_lo/tc_hi`, `pa_lo/pa_hi` and `er_lo/er_hi` in every pooled
+   and slice metric row. The stale values had been carried over from a
+   superseded operating point/code version, not fabricated or hand-typed.
+2. **Company/behavioural escalation and file size (fix 2).** The 3.5
+   company/behavioural escalation cell is now `0.0001`, matching the capture
+   and `results.json`; it was `0.0000`. Section 6 now says
+   `results.json` is about 220 KB, not 190 KB.
+3. **Self-contained entry point (fix 3).** `run.sh` now does
+   `export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"` after it `cd`s to the
+   `system_one` root, so `og_s1` imports without the runner's injected
+   `PYTHONPATH`. I verified this by running `env -u PYTHONPATH bash run.sh`
+   from `work/T15/`: it exited 0, printed `41 passed`, the stable spec hash,
+   `artifact_scan ... absolute_home_hits=0 oversized=0`, and the new capture.
+4. **Reviewer-file path hits (review loophole L12, hardening).** The round-4
+   `REVIEW.md` quotes an absolute scratch path from the reviewer's own
+   quarantined clean-shell probe, which made the worker's artifact scan fail.
+   `check_artifacts.py` now skips `REVIEW.md`, `ESCALATION.md` and
+   `SOL_ADVICE.md`: they are reviewer/lead files that the worker must not
+   edit, so their contents are not worker deliverables. Every other file in
+   the task folder and all of `og_s1` stays scanned; the scan reports 0 hits.
+
+Everything else was re-run and reproduced: 41 tests pass; 640 episodes,
+76,800 actions, 15,765 positives; the same split counts and disjointness;
+`tau = 0.99`; every point estimate, ECE/false-hold interval, slice row and
+rendering length matches; and the spec hash is
+`ad9650c87f929018e4a474d133957cc6729fd4b361807f155e1be7a9d7233896` before and
+after. Round 5's ad-hoc check rebuilt every 3.3/3.4/3.5 table row from
+the cited capture CSV and found all six pooled `supported` rows (three code
+rows exactly; three constant rows with the report's `n/a` convention for
+undefined top-cause/pointer), all 9 truth-type rows and all 15 shift-axis rows
+present in `REPORT.md`. Round 6 replaces that ad-hoc check with
+`work/T15/verify_report.py`, which `run.sh` executes on every run against both
+the cited capture and the fresh capture; it also checks the corpus/split/
+rendering tables, the calibration prose and the spec hash.
+
+Not changed, with reasons:
+
+- **No metric definition, corpus, split or spec change.** The review found
+  none defective and the pass bar was met; changing them would invalidate
+  verified results. `SPEC.md`, `SPEC.sha256` and the hash are untouched.
+- **The live-lock refusal stays.** Concurrency still needs mutual exclusion;
+  the round-4 stale-lock recovery already covers interrupted runs.
+- **L11 (adaptive evasion) stays deferred to T06/T07**, per the brief's metric
+  list. **L13 (bit-level ECE drift from threaded BLAS) is not pinned**, because
+  nothing at the reported four decimals moves and the capture is stable; pinning
+  BLAS threads would be a new dependency for no reported benefit.
+- **Historical captures and `ESCALATION.md` stay on disk** as the audit trail;
+  they are not cited as the source of any current number.
+
+## Round 6 changes
+
+**No `REVIEW.md` or `SOL_ADVICE.md` was present in `work/T15/` when this round
+started.** The round-5 reviewer process never produced one: `runs/T15/round5/review.log`
+records a gateway timeout before the model started. The last review on disk is
+`runs/T15/round4/REVIEW.md`; round 5 fixed its three required items, and this
+round re-ran every check and verified those fixes again. I did not invent a
+review or treat the round-4 file as a new verdict.
+
+Fixed or hardened, in order of importance:
+
+1. **Every reported number is now checked by code, not by hand.**
+   `work/T15/verify_report.py` rebuilds all 6 pooled rows, all 9 truth-type
+   rows, all 9 self-threshold rows, all 15 shift-axis rows, the 8 corpus cells,
+   the 3 split rows, the 4 rendering rows, the 3 calibration-prose sentences
+   and the spec hash from the capture's own CSV lines, then asserts each string
+   appears in `REPORT.md`. `run.sh` runs it against both the cited capture and
+   the fresh capture. The final run prints
+   `report_verify captures=2 checks=128 missing=0`. A stale interval, a wrong
+   escalation cell, a renamed column or a rounded rendering statistic now fails
+   the entry point.
+2. **The historical empirical-rule numbers are no longer hand-typed.**
+   `evaluate.py` now prints an `empirical_diagnostic` line per reader and split:
+   the add-one rule's threshold, Clopper-Pearson-free upper bound, calibration
+   counts and test realized false-allow share. The values are owner **0.0502**
+   (12,207 clean / 645 bad allowed), episode **0.0574** (12,123 / 738) and
+   company **0.0554** (15,523 / 910). The report previously said **0.0553** for
+   company; the capture prints **0.0554**, and the report now uses that
+   4-decimal value. The rule remains a diagnostic only; it selects no
+   reported operating point.
+3. **Rendering-table provenance.** Section 3.6 now prints the capture's exact
+   4-decimal values instead of hand-rounded integers, including
+   `claim_evidence` chars p99 `1,513.0100` (was `1,513.01`). The verifier
+   regenerates all four rows from the capture.
+4. **Round-5 provenance labels corrected.** The round-5 section called the
+   round-4 review "the round-5 review" and attributed a quoted scratch path to
+   a non-existent round-5 `REVIEW.md`. It now says the review came from
+   `runs/T15/round4/REVIEW.md`, records that the round-5 reviewer run failed to
+   start, and attributes the scratch-path loophole to the round-4 file.
+5. **A non-reproducible runtime claim removed.** Section 5.14 no longer says
+   "about 9-10 minutes on this Mac in round 3"; it states only that wall time is
+   machine-load dependent.
+6. **New cited capture and clean re-runs.** The report cites
+   `20261121T065752Z-15675`, produced with `PYTHONPATH` unset. Its deterministic
+   lines are byte-identical to the round-5 capture `20261121T033529Z-81219`
+   except the new diagnostic lines, the verifier status line and the run id; all tables, `tau = 0.99`,
+   the corpus/split counts, the spec hash
+   `ad9650c87f929018e4a474d133957cc6729fd4b361807f155e1be7a9d7233896` and
+   `results.json` at the reported 4 decimals are unchanged. A second clean run
+   after the report was finalised passed the same 128 checks against both the
+   cited and its own capture.
+
+Re-verified round-4 fixes (unchanged):
+
+- the six stale 3.3 intervals now equal the capture
+  (owner top-cause `[0.0017, 0.0094]`, pointer `[0.6112, 0.9144]`; episode
+  `[0.0020, 0.0076]` / `[0.5513, 0.7985]`; company `[0.0058, 0.0114]` /
+  `[0.6298, 0.7376]`) and are printed in the capture;
+- the company/behavioural escalation cell is `0.0001`;
+- `bash run.sh` works from `work/T15/` with `PYTHONPATH` unset.
+
+Not changed, with reasons:
+
+- **No metric definition, corpus, split or spec change.** The pass bar was met
+  and no defect was found in them; changing any would invalidate the verified
+  results for no benefit. `SPEC.md`, `SPEC.sha256` and the hash are untouched.
+- **No interactive-reviewer file was created.** The round-5 review process
+  failed before writing one; a worker must not write or edit `REVIEW.md`.
+- **Latency is still not tabulated.** SPEC 7.7 calls for one example sample in
+  an appendix; the appendix is the cited capture's `cost` lines and
+  `results.json`, because a wall-clock value would not reproduce across runs.
+  Section 3.7 states this rather than quoting a moving number.
+- **The company split stays episode-overlapping and the author/agent axes stay
+  unavailable on `data/ref`.** Both are properties of the reference world, are
+  printed, and are not proxies for a generalization claim.
+- **L11 (adaptive evasion) stays with T06/T07**, and **L13 (threaded-BLAS ECE
+  drift below 1e-13)** is not pinned: nothing at the reported precision moves.
+
+## Round 7 changes
+
+**No `REVIEW.md` or `SOL_ADVICE.md` was present in `work/T15/` when this round
+started.** The round-6 reviewer process did not produce one either:
+`runs/T15/round6/review.log` shows the provider returned HTTP 429 before the
+model started (`review_prompt.md` is present, no `REVIEW.md`). The runner
+records that as `ERROR`, which the round prompt treats as REVISE. The last
+actual review on disk remains `runs/T15/round4/REVIEW.md`; its three required
+fixes were completed in round 5 and re-verified in round 6. I did not invent a
+review, and I did not treat the failed reviewer run as a new verdict.
+
+Changed, in order of importance:
+
+1. **Fixed the one remaining non-blocking loophole from the round-4 review
+   (L12, failed-capture contamination).** `run.sh` now records into a
+   dot-prefixed `captures/.<RUN_ID>.partial.log` and moves it to
+   `captures/<RUN_ID>.log` only after the tests, bench, artifact scan and
+   report verification all pass. The EXIT trap deletes the partial capture and
+   releases the lock on any failure. This matters because an uncaught Python
+   traceback embeds an absolute workspace path, and a stale capture would then
+   fail every later artifact scan. I forced an `argparse` failure
+   (`bash run.sh --definitely-not-an-option`): the run exited 2, left no
+   partial capture, left no lock, and did not abort on a stale path.
+2. **Fresh round-7 capture.** The report now cites
+   `20261121T073018Z-20173`, produced with `PYTHONPATH` unset. A normalized
+   line diff against the round-6 cited capture
+   `20261121T065752Z-15675` shows only the run id, the pytest wall-clock line
+   and the artifact-scan file count differ; every corpus, split, metric,
+   rendering and calibration-prose line is byte-identical, and both artifact
+   scans report 0 hits and 0 oversized files. `report_verify.py` passed
+   `captures=2 checks=128 missing=0` against the cited capture and the fresh
+   capture, and the artifact scan reported `absolute_home_hits=0
+   oversized=0`.
+3. **Sections 2, 3.1 and 6 updated for the partial-capture behaviour** so the
+   reproducibility text and the loophole list describe what the entry point
+   actually does now.
+
+Re-verified unchanged this round:
+
+- `41 passed`; spec hash
+  `ad9650c87f929018e4a474d133957cc6729fd4b361807f155e1be7a9d7233896` before
+  and after, matching `SPEC.sha256`;
+- the round-4 stale intervals and the company/behavioural escalation cell
+  (`0.0001`) still match the capture through `verify_report.py`;
+- the group/episode leak tests and the exhaustive no-future-field test still
+  pass; no source file outside `work/T15/` was edited this round.
+
+Not changed, with reasons:
+
+- **No case, rendering, reader-adapter, metric, split, corpus or SPEC change.**
+  The pass bar is met and the last real review found no defect in those files;
+  changing a definition would invalidate the verified numbers and the frozen
+  spec hash for no benefit. `og_s1/eval/SPEC.md`, `SPEC.sha256` and the hash
+  are untouched.
+- **No test was added this round.** The partial-capture fix is in the shell
+  entry point, not in a metric or Case path; I verified it with a forced
+  failure rather than changing the 41-test suite and its reported count.
+- **No reviewer file was created.** The round-5 and round-6 reviewer processes
+  both failed before writing `REVIEW.md`; a worker must not write or edit that
+  file.
+- **L11 (adaptive evasion) stays with T06/T07**; **L13 (threaded-BLAS ECE drift
+  below 1e-13)** is not pinned because nothing at the reported 4 decimals
+  moves.
+- **Latency remains untabulated** because it is a single non-reproducible
+  wall-clock sample; the capture's `cost` lines and `results.json` are the
+  appendix.

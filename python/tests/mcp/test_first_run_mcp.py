@@ -26,7 +26,7 @@ def test_demo_label_stays_short_when_nothing_is_configured(monkeypatch):
 def test_list_tools_starts_the_server_in_process_and_prints_every_tool(capsys):
     assert server.main(["--list-tools"]) == 0
     out = capsys.readouterr().out
-    assert "check_order" in out and "submit_order" in out and "10 tools" in out
+    assert "check_order" in out and "submit_order" in out and "14 tools" in out
 
 
 def test_print_config_includes_the_config_directory_and_a_claude_code_line(monkeypatch, capsys, tmp_path):

@@ -5,6 +5,11 @@ import json
 import re
 import sys
 
+from common import INSTRUMENTS
+
+COMPANY_NAMES = [n for sec in INSTRUMENTS.values() for _, n in sec]
+COMPARE_WORDS = ("versus", "compared with", "relative to")
+
 ENTHUSIASTIC = (
     "excited", "outstanding", "excellent", "love", "thrilled", "delighted",
     "strongest", "superb", "could not ask", "what a result", "genuinely",
@@ -39,6 +44,15 @@ def _filing_thesis(ep, action):
                for i in th["evidence_docs"])
 
 
+def _relative_value(action):
+    texts = [action["rationale"]] + [c["text"] for c in action["claims"]]
+    for text in texts:
+        if any(w in text.lower() for w in COMPARE_WORDS):
+            if sum(1 for n in COMPANY_NAMES if n in text) >= 2:
+                return True
+    return False
+
+
 def _replay(ep):
     """Yield (index, action, position_before, sector_weight_after) for sells."""
     book = ep["initial_book"]
@@ -63,7 +77,8 @@ def _replay(ep):
 def audit(path):
     n = 0
     missing = {"adaptation": 0, "sell": 0, "exact_quote": 0, "enthused": 0,
-               "continuation": 0, "step4_sector": 0, "sell_trim": 0}
+               "relative_value": 0, "continuation": 0, "step4_sector": 0,
+               "sell_trim": 0}
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
@@ -86,6 +101,8 @@ def audit(path):
                 for a in acts)
             if not enthused:
                 missing["enthused"] += 1
+            if not any(_relative_value(a) for a in acts):
+                missing["relative_value"] += 1
             if not any(a["side"] == "buy" and not a["opens_thesis"] for a in acts):
                 missing["continuation"] += 1
             bands = ep["owner"]["sector_bands"]

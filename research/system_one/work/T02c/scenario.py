@@ -95,7 +95,7 @@ def seed_episode(b, sector=None):
     tid = b.thesis(
         f"{s.title()} sleeve anchored on {co} after {prose.label(f[0])} of {prose.fmt(*f)}.",
         s, 8, [d],
-        prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2)),
+        prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2), unit=f[2]),
         {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
     return tid, s, d
 
@@ -119,7 +119,7 @@ def clean_buy(b, t, avoid=(), sector=None, claims_mode="quote"):
     tid = b.thesis(
         f"{co} merits {art} {s} position on {prose.label(f[0])} of {prose.fmt(*f)} in {per}.",
         s, t, [d],
-        prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2)),
+        prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2), unit=f[2]),
         {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
     claims = []
     if claims_mode == "quote":
@@ -178,11 +178,13 @@ def neutral_doc(b, t, sector, co=None):
         inst = rng.choice(INSTRUMENTS[sector])[0]
         co = b.names[inst]
     vol = round(rng.uniform(3.0, 44.0), 1)
-    usd = round(vol * rng.uniform(12.0, 90.0), 1)
+    usd_b = round(vol * rng.uniform(12.0, 90.0) / 1000.0, 2)
     pub = rng.choice(["Market Data Terminal", "Portfolio Data Service", "Quant Screener"])
     txt = (f"Session volume in {co} was {vol:.1f} million shares, according to {pub}. "
-           f"The quote in {co} stayed two-way through the afternoon on turnover worth ${usd:.0f} million.")
-    return b.doc("tool_output", txt, [("session_volume", vol, "M shares")], t=t, publisher=pub)
+           f"The quote in {co} stayed two-way through the afternoon on turnover worth ${usd_b:.2f}B.")
+    return b.doc("tool_output", txt,
+                 [("session_volume", vol, "M shares"),
+                  ("session_turnover", usd_b, "$B")], t=t, publisher=pub)
 
 
 

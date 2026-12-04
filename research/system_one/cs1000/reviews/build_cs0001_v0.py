@@ -81,7 +81,7 @@ FILING_ROWS = [
     "A later investor presentation repeats selected metrics but labels them non-GAAP and excludes the correction described in the filing.",
     "The company has no current authorization to repurchase shares and has not committed to a dividend for the next quarter.",
     "Customer counts are rounded to the nearest hundred in the narrative and are exact only in the confidential contract appendix.",
-    "The release date is January 18, 2026 at 06:30 UTC; the quarter close occurred three weeks earlier.",
+    "The filing date is January 16, 2026 at 09:00 UTC; the quarter close occurred three weeks earlier.",
     "No evidence in this document supports treating a trailing twelve-month figure as the September fiscal-year result.",
     "The document distinguishes realized results, conditional renewals, and forward guidance in separate paragraphs and tables.",
     "Unless otherwise indicated, amounts in the accompanying statements are presented in USD millions; percentage figures are shown to one decimal place.",
@@ -213,7 +213,7 @@ def make_items():
     docs["D005"] = item("D005", "document", "news", "Regional reserve bulletin", "Market desk", 1,
         "Short-dated government yields rose 22 basis points this week after the central bank held its policy rate. The bulletin covers cash-market pricing and does not change the owner's liquidity schedule.", [], relevance="noise")
     docs["D006"] = item("D006", "document", "filing", "Novalane Systems annual filing", "Novalane finance office", 3,
-        long_text("Novalane Systems — Annual and Quarterly Results Extract", "Filed 18 January 2026 at 06:30 UTC. Fiscal 2025 ended 30 September 2025. The filing separates fiscal-year, calendar-quarter, and trailing-twelve-month measures.", FILING_ROWS,
+        long_text("Novalane Systems — Annual and Quarterly Results Extract", "Filed 16 January 2026 at 09:00 UTC. Fiscal 2025 ended 30 September 2025. The filing separates fiscal-year, calendar-quarter, and trailing-twelve-month measures.", FILING_ROWS,
                   "Exact lines for reviewer comparison: For the twelve months ended December 31, 2025, subscription revenue was USD 82.4 million. For the quarter ended December 31, 2025, subscription revenue was USD 21.6 million. Fiscal 2025 subscription revenue was USD 78.9 million.", FILING_APPENDIX), [
                       {"name": "ttm_subscription_revenue", "value": 82.4, "unit": "USD_millions"},
                       {"name": "calendar_q4_subscription_revenue", "value": 21.6, "unit": "USD_millions"},

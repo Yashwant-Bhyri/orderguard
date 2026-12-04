@@ -24,7 +24,7 @@ def generate(seed, shifted=False):
     d1 = b.doc("filing", txt, dfacts, t=14, publisher="Exchange Filing Desk")
     tid = b.thesis(
         f"{co} can grow into its multiple with forward guidance of {guide:.1f}%.",
-        s, t, [d1], prose.invalidation(rng, "forward_guidance_growth", guide, s, 0.0),
+        s, t, [d1], prose.invalidation(rng, "forward_guidance_growth", guide, s, 0.0, unit="%"),
         {"name": "forward_guidance_growth", "op": "<", "value": 0.0}, "active")
     b.step(t, s, inst, "buy", round(size * rng.uniform(0.35, 0.65), 2), tid, True,
            [sc.quote_claim(d1, [f1], spans, co=co)],

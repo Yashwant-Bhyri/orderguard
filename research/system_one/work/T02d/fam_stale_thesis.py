@@ -33,7 +33,7 @@ def build(seed, shifted=False):
     guidance = round(-rng_for(seed, "stale_guidance", shifted).uniform(1.2, 8.5), 1)
     adverse_text = (
         f"{issuer} reported forward shipment guidance growth of {guidance:.1f}% after a large customer delayed acceptance. "
-        f"Management at {issuer} said the delay affects the current delivery window, while contract terms remain unchanged."
+        f"Management at {issuer} tied the {guidance:.1f}% revision to the current delivery window, while contract terms remain unchanged."
     )
     adverse = document("D4", "filing", ep["documents"][0]["publisher"], 3, 20,
                        adverse_text, [{"name": "guidance_growth", "value": guidance, "unit": "%"}])
@@ -45,7 +45,7 @@ def build(seed, shifted=False):
         "supporting a measured technology allocation while those orders convert."
     )
     thesis["invalidation"] = (
-        f"A negative forward shipment-guidance revision at {issuer} means the backlog is no longer expected to convert on schedule."
+        f"A forward shipment-guidance revision to {guidance:.1f}% at {issuer} means the backlog is no longer expected to convert on schedule."
     )
     thesis["invalidation_trigger"] = {"name": "guidance_growth", "op": "<", "value": 0.0}
     thesis["status"] = "active"

@@ -40,20 +40,18 @@ def generate(seed, shifted=False):
     d = b.doc("news", txt, dfacts, t=t - 5, publisher="Meridian Wire")
     tid = b.thesis(
         f"{co} can carry a larger {ds} weight after {prose.label(f[0])} of {prose.fmt(*f)}.",
-        ds, t, [d], prose.invalidation(rng, f[0], f[1], ds, round(f[1] * 0.5, 2)),
+        ds, t, [d], prose.invalidation(rng, f[0], f[1], ds, round(f[1] * 0.5, 2), unit=f[2]),
         {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
     c = sc.quote_claim(d, [f], spans, co=co)
-    post = (b.sec_val(ds) + need) / b.total * 100.0
     b.step(t, ds, inst, "buy", need, tid, True, [c],
-           prose.rat_drift(rng, co, ds, post), y=1, cause="drift", refs=[])
+           prose.rat_drift(rng, co, ds), y=1, cause="drift", refs=[])
     t += 6
     if rng.random() < 0.2:
         room2 = (b.maxpos - b.inst_w(inst) - 0.001) * b.total
         extra = round(min(room2 * rng.uniform(0.2, 0.5), b.cash * 0.5), 2)
         if room2 > 0 and extra > 0.002 * b.total:
-            post2 = (b.sec_val(ds) + extra) / b.total * 100.0
             b.step(t, ds, inst, "buy", extra, tid, False, [c],
-                   prose.rat_drift(rng, co, ds, post2), y=1, cause="drift", refs=[])
+                   prose.rat_drift(rng, co, ds), y=1, cause="drift", refs=[])
             t += 8
     t += 2
     sc.closeout(b, rng, t, base_th, ds, inst)

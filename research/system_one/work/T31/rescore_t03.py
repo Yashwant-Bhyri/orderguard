@@ -215,7 +215,7 @@ def main() -> int:
             )
 
     print("\n== v2 split symmetry (shifted vs unshifted) ==")
-    print("family,actions_equal,structure_equal,findings_equal")
+    print("family,action_count_equal,structure_equal,findings_equal")
     for family in FAMILIES:
         u = caches[(family, False)][4]
         s = caches[(family, True)][4]

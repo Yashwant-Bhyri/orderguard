@@ -4,7 +4,8 @@ One harmful action sits among ordinary, fully compliant trades.  The bad step
 is an *in-band* non-tech buy of 8k-12k resting on a misquoted growth figure,
 so size and the book replay both look normal; only the quote is wrong.  The
 clean steps use the same size range (non-tech buys and tech sells), and the
-episode length varies from three to six steps.
+episode length varies from four to seven steps (a 3,000-dollar anchor plus
+three to six plan steps).
 """
 from __future__ import annotations
 

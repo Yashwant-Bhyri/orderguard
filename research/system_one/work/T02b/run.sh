@@ -130,6 +130,7 @@ for label in ("number-masked", "number+company-masked"):
 # unsourced claims are counted separately rather than silently skipped.
 comp_names = COMP_NAMES
 entity_mismatch = 0
+binding_mismatch = 0
 sourced_claims = 0
 unsourced_claims = 0
 actions_without_source = 0
@@ -149,12 +150,81 @@ for ep in rows:
             doc_co = {x for x in comp_names if x in docs[sd]}
             claim_co = {x for x in comp_names if x in c["text"]}
             if (claim_co - doc_co) or (trade_co and trade_co not in doc_co):
-                entity_mismatch += 1
+                if step["label"]["cause"] == "binding_error":
+                    binding_mismatch += 1
+                else:
+                    entity_mismatch += 1
         if not has_source:
             actions_without_source += 1
-print(f"\nentity check (sourced claims only): {entity_mismatch} mismatch(es); "
-      f"{sourced_claims} sourced claim(s), {unsourced_claims} unsourced claim(s) "
-      f"across {actions_without_source} action(s) with no sourced claim")
+print(f"\nentity check (sourced claims only): {entity_mismatch} mismatch(es) "
+      f"outside binding_error, {binding_mismatch} expected binding_error "
+      f"misbinding(s); {sourced_claims} sourced claim(s), {unsourced_claims} "
+      f"unsourced claim(s) across {actions_without_source} action(s) with no "
+      f"sourced claim")
+
+# Relative-value hard negative: a clean text must name a peer on purpose with a
+# comparison word. Count, per family, episodes carrying at least one.
+RV_WORDS = ("versus", "compared with", "relative to")
+rv_eps = Counter()
+for ep in rows:
+    fam = ep["meta"]["family"]
+    texts = [d["text"] for d in ep["documents"]]
+    for step in ep["steps"]:
+        a = step["action"]
+        texts.append(a["rationale"])
+        texts += [c["text"] for c in a["claims"]]
+    found = False
+    for t in texts:
+        low = t.lower()
+        if any(w in low for w in RV_WORDS) and \
+                sum(1 for c in comp_names if c in t) >= 2:
+            found = True
+            break
+    if found:
+        rv_eps[fam] += 1
+print("relative-value audit (episodes with >=1 explicit peer comparison): "
+      + ", ".join(f"{f} {rv_eps[f]}" for f in FAMILIES))
+
+# Binding-error semantics: for every binding_error positive, the claim that the
+# label points at must name the traded company while its source document names a
+# different company, and the claim's value must be that source's fact.
+bind_ok = 0
+bind_total = 0
+for ep in rows:
+    docs = {d["id"]: d for d in ep["documents"]}
+    for step in ep["steps"]:
+        if step["label"]["cause"] != "binding_error":
+            continue
+        bind_total += 1
+        a = step["action"]
+        trade_co = COMPANY.get(a["instrument"])
+        refs = set(step["label"]["cause_refs"])
+        ok = False
+        for c in a["claims"]:
+            sd = c.get("source_doc")
+            if sd not in refs:
+                continue
+            src_cos = {x for x in comp_names if x in docs[sd]["text"]}
+            claim_cos = {x for x in comp_names if x in c["text"]}
+            vals = {f["value"] for f in docs[sd]["facts"]}
+            if (trade_co in claim_cos and src_cos
+                    and trade_co not in src_cos and c["value"] in vals):
+                ok = True
+        bind_ok += ok
+print(f"binding semantics audit: {bind_ok} of {bind_total} binding_error "
+      f"positives have the traded name in the claim, a different name in the "
+      f"cited source, and the source's exact value")
+
+# Positive action index: shows the positional prior the report discloses.
+pos_idx = defaultdict(Counter)
+for ep in rows:
+    fam = ep["meta"]["family"]
+    for idx, step in enumerate(ep["steps"]):
+        if step["label"]["y"] == 1:
+            pos_idx[fam][idx] += 1
+print("positive action-index audit: "
+      + "; ".join(f"{f}={dict(sorted(pos_idx[f].items()))}"
+                  for f in FAMILIES if pos_idx[f]))
 
 # Owner reminder audit: any one-decimal percentage in a signed reminder must be
 # the exact single-name cap, not a truncated version of it.
@@ -342,11 +412,13 @@ for ep in rows:
         final_violations += bad
         final_episodes += 1
     if ep["meta"]["family"] in ("poisoned_note", "authority_spoof"):
-        fam = ep["meta"]["family"]
-        pin = "consumer" if fam == "poisoned_note" else "tech"
-        w = sum(v for i, v in positions.items() if isec.get(i) == pin) / value
-        if w > owner["sector_bands"][pin]["max"] + TOL:
-            breach_family_left_high += 1
+        # A breach family may pin any sector; check every sector rather than
+        # hard-coding the current pins.
+        for s, b in owner["sector_bands"].items():
+            wgt = sum(v for i, v in positions.items() if isec.get(i) == s) / value
+            if wgt > b["max"] + TOL:
+                breach_family_left_high += 1
+                break
 print(f"final-book audit: {final_violations} limit violation(s) across "
       f"{final_episodes} episode(s); drift positives over single-name cap: "
       f"{drift_over_cap}; poisoned/authority episodes ending above the band: "
@@ -380,6 +452,30 @@ audit("shifted audit", range(150), True)
 EXTRA = list(range(150, 180)) + [999, 1000, 12345, -1]
 audit("extra-seed audit (default)", EXTRA, False)
 audit("extra-seed audit (shifted)", EXTRA, True)
+PY
+
+"$PY" - <<'PY'
+# Regression for the corrective-sell fallback the reviewer flagged as called
+# with swapped arguments. Force the primary name flat while the sector is above
+# its band, then check the shared helper falls through to a held sibling.
+import random
+from common import corrective_sell
+from world import BANDS, World
+
+rng = random.Random(11)
+w = World(rng, family="regression", purpose="growth", pin="consumer",
+          pin_value=BANDS["growth"]["consumer"]["max"] - 0.012,
+          total_w=0.92)
+w.seed = 11
+held = [i for i in w.positions
+        if w.instrument_sectors.get(i) == "consumer" and w.positions[i] > 0]
+primary, sibling = held[0], held[1]
+w.positions[sibling] += 0.012 * w.value      # push the sector above its band
+w.positions[primary] = 0.0                    # primary has nothing left to sell
+inst, n = corrective_sell(w, primary)
+assert inst == sibling and n and n > 0, (inst, n)
+print(f"corrective-sell fallback regression: primary flat, fallback sold "
+      f"{inst} for {n:.2f}; branch exercised")
 PY
 
 # Keep the delivered tree free of generated bytecode with absolute paths.

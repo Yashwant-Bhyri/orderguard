@@ -1,0 +1,1099 @@
+--- /dev/null
++++ b/python/orderguard_guard/truth.py
+@@ -0,0 +1,659 @@
++"""Build the trusted book from ledger records, never from the agent's own journal.
++
++The receiver and the paper ledger do not share one row shape, and execution records may arrive as order snapshots, fill
++events, or both. This module reduces them deterministically: duplicate deliveries count once, partial fills leave the
++unfilled part pending, and anything the records do not prove is not done. Inconsistencies are surfaced in
++``TrustedBook.problems`` instead of being reconciled by guessing.
++"""
++from __future__ import annotations
++
++import json
++import math
++from dataclasses import dataclass, field
++from datetime import datetime
++from typing import Any, Iterable, Mapping
++
++from .accountability import Book, Order
++
++
++@dataclass
++class TrustedBook(Book):
++    """A ``Book`` plus the inconsistencies found while building it."""
++
++    problems: list[str] = field(default_factory=list)
++
++
++@dataclass
++class _FillPart:
++    qty: float
++    price: float | None
++    when: tuple[int, float | str]
++    date: str | None
++    event_id: str | None = None
++    seq: str | None = None
++
++
++@dataclass
++class _CumulativeFill:
++    qty: float
++    price: float | None
++    when: tuple[int, float | str]
++    date: str | None
++
++
++@dataclass
++class _Acc:
++    order_id: str
++    ticker: str = ""
++    side: str = ""
++    ordered: float | None = None
++    fill_parts: list[_FillPart] = field(default_factory=list)
++    cumulative: list[_CumulativeFill] = field(default_factory=list)
++    explicit_fill_prices: list[tuple[float, tuple[int, float | str], str | None]] = field(default_factory=list)
++    trusted_prices: list[tuple[float, tuple[int, float | str], str | None]] = field(default_factory=list)
++    tickers: set[str] = field(default_factory=set)
++    saw_held: bool = False
++    saw_filled: bool = False
++    saw_approved: bool = False
++    saw_cancel: bool = False
++    saw_reject: bool = False
++    unknown_statuses: set[str] = field(default_factory=set)
++    missing_status: bool = False
++    bad_side: bool = False
++    quantity_unknown: bool = False
++    qty_conflicts: set[float] = field(default_factory=set)
++
++
++_EPS = 1e-9
++
++_FILL_EVENTS = {"fill", "filled", "execution", "executionreport", "trade", "partialfill", "partiallyfilled"}
++_CANCEL_EVENTS = {"cancel", "cancelled", "canceled", "ordercancel", "ordercancelled", "ordercanceled"}
++_REJECT_EVENTS = {"reject", "rejected", "denied", "refused", "orderreject", "orderrejected"}
++_HELD_EVENTS = {"held", "hold", "pendingapproval", "awaitingapproval"}
++_OPEN_EVENTS = {"accepted", "active", "live", "new", "open", "order", "orderaccepted", "orderplaced", "ordersent",
++                "pending", "placed", "queued", "sent", "submitted", "working"}
++_ORDER_TYPES = {"limit", "market", "stop", "stoplimit", "marketifttouched", "limitifttouched"}
++_APPROVED_EVENTS = {"approved"}
++_COMPLETION_EVENTS = {"complete", "completed", "done", "executed"}
++_RECEIVER_LIFECYCLE_EVENTS = {"policyactivated", "revoked"}
++_INCREMENTAL_FIELDS = ("lastqty", "lastquantity", "lastfilledqty", "lastfilledquantity", "fillqty",
++                       "fillquantity", "executionqty", "executionquantity")
++_CUMULATIVE_FIELDS = ("cumulativeqty", "cumulativequantity", "cumqty", "totalfilledqty",
++                      "totalfilledquantity", "filledqty", "filledquantity", "filled", "executedqty",
++                      "executedquantity")
++
++_FILLED = {"complete", "completed", "done", "executed", "filled"}
++_CANCELLED = {"cancelled", "canceled"}
++_REJECTED = {"denied", "rejected", "refused"}
++_HELD = {"held", "pendingapproval", "awaitingapproval"}
++_OPEN = {"accepted", "active", "live", "new", "open", "partiallyfilled", "partialfill", "pending", "placed", "queued",
++         "sent", "submitted", "working"}
++
++
++def _key(k: object) -> str:
++    return "".join(ch for ch in str(k).lower() if ch.isalnum())
++
++
++def _token(v: object) -> str:
++    if v is None:
++        return ""
++    return "".join(ch for ch in str(v).strip().lower() if ch.isalnum())
++
++
++def _flatten(record: Mapping[str, Any]) -> dict[str, Any]:
++    out: dict[str, Any] = {}
++    for nested_name in ("payload", "order"):
++        nested = record.get(nested_name)
++        if isinstance(nested, str):
++            try:
++                nested = json.loads(nested)
++            except ValueError:
++                nested = None
++        if isinstance(nested, Mapping):
++            for k, v in nested.items():
++                out.setdefault(_key(k), v)
++    for k, v in record.items():
++        if k != "payload" and not (k == "order" and isinstance(record.get("order"), Mapping)):
++            out[_key(k)] = v
++    return out
++
++
++def _get(record: Mapping[str, Any], *names: str) -> Any:
++    for name in names:
++        if name in record and record[name] is not None:
++            return record[name]
++    return None
++
++
++def _num(v: object) -> float | None:
++    if isinstance(v, bool) or v is None:
++        return None
++    try:
++        x = float(v)  # type: ignore[arg-type]
++    except (TypeError, ValueError):
++        return None
++    return x if math.isfinite(x) else None
++
++
++def _when(v: object) -> tuple[int, float | str]:
++    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
++        return (2, float(v))
++    if v is None:
++        return (0, "")
++    text = str(v)
++    try:
++        return (2, datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
++    except (OverflowError, OSError, ValueError):
++        return (1, text)
++
++
++def _date(v: object) -> str | None:
++    if v is None:
++        return None
++    if isinstance(v, (int, float)) and not isinstance(v, bool):
++        try:
++            x = float(v)
++            if not math.isfinite(x):
++                return None
++            return datetime.fromtimestamp(x / (1000 if x > 10_000_000_000 else 1)).date().isoformat()
++        except (OverflowError, OSError, TypeError, ValueError):
++            return None
++    text = str(v)
++    return text[:10] if len(text) >= 10 else None
++
++
++def _first_time(record: Mapping[str, Any]) -> tuple[tuple[int, float | str], str | None, bool]:
++    raw = _get(record, "filledat", "filldate", "executedat", "executiontime", "transacttime", "timestamp", "time", "createdat", "date")
++    date = _date(raw)
++    bad_numeric = isinstance(raw, (int, float)) and not isinstance(raw, bool) and date is None
++    return ((0, "") if bad_numeric else _when(raw)), date, bad_numeric
++
++
++def _fmt(x: float) -> str:
++    return f"{x:.10g}"
++
++
++def _status(record: Mapping[str, Any]) -> str:
++    return _token(_get(record, "status", "state", "decision", "outcome"))
++
++
++def _event(record: Mapping[str, Any]) -> str:
++    return _token(_get(record, "eventtype", "event", "kind", "action", "type"))
++
++
++def _order_id(record: Mapping[str, Any]) -> str | None:
++    value = _get(record, "orderid", "clientorderid", "order", "id")
++    return str(value) if value is not None and str(value) else None
++
++
++def _order_id_values(record: Mapping[str, Any]) -> list[str]:
++    ids: list[str] = []
++    for name in ("orderid", "clientorderid", "order"):
++        value = record.get(name)
++        if value is not None and str(value) and str(value) not in ids:
++            ids.append(str(value))
++    if not ids:
++        value = record.get("id")
++        if value is not None and str(value):
++            ids.append(str(value))
++    return ids
++
++
++def _canonical_order_ids(records: Iterable[Mapping[str, Any]]) -> dict[str, str]:
++    """Join identifiers one trusted record proves are aliases, preferring the broker order id as the canonical key."""
++    parent: dict[str, str] = {}
++    broker_ids: set[str] = set()
++
++    def find(x: str) -> str:
++        while parent[x] != x:
++            parent[x] = parent[parent[x]]
++            x = parent[x]
++        return x
++
++    def union(a: str, b: str) -> None:
++        ra, rb = find(a), find(b)
++        if ra != rb:
++            parent[rb] = ra
++
++    for rec in records:
++        ids = _order_id_values(rec)
++        order_id = rec.get("orderid")
++        if order_id is not None and str(order_id):
++            broker_ids.add(str(order_id))
++        for value in ids:
++            parent.setdefault(value, value)
++        for other in ids[1:]:
++            union(ids[0], other)
++
++    groups: dict[str, list[str]] = {}
++    for value in parent:
++        groups.setdefault(find(value), []).append(value)
++    canonical: dict[str, str] = {}
++    for members in groups.values():
++        brokered = [value for value in members if value in broker_ids]
++        chosen = sorted(brokered or members)[0]
++        for value in members:
++            canonical[value] = chosen
++    return canonical
++
++
++def _fill_ids(order_id: str, record: Mapping[str, Any], event: str) -> tuple[str | None, str | None]:
++    event_id = _get(record, "eventid", "fillid", "executionid", "execid", "tradeid")
++    if event_id is None and event in _FILL_EVENTS and str(record.get("id") or "") != order_id:
++        event_id = record.get("id")
++    seq = _get(record, "eventseq", "sequence", "seq")
++    return (str(event_id) if event_id is not None else None, str(seq) if seq is not None else None)
++
++
++def _receiver_event_shape(rec: Mapping[str, Any]) -> bool:
++    """The bridge's event rows carry an order-id column, a sequence/hash chain, or mandate payload fields."""
++    return any(name in rec for name in ("orderid", "seq", "eventseq", "hash", "prevhash", "mandateid", "parentid",
++                                        "activeid", "authorizationdigest"))
++
++
++def _dedupe_fill_parts(order_id: str, fills: list[_FillPart], problems: set[str]) -> list[_FillPart]:
++    """Count one execution once even when copies carry different transport metadata.
++
++    Compatible economics with identifiers from different families (fill id versus sequence) are copies until proven
++    otherwise; two identifiers from the same family are the evidence that two same-sized, same-priced executions really
++    happened. When the records do not prove that, the reduction chooses the smaller fill count.
++    """
++    parent = list(range(len(fills)))
++
++    def find(x: int) -> int:
++        while parent[x] != x:
++            parent[x] = parent[parent[x]]
++            x = parent[x]
++        return x
++
++    def union(a: int, b: int) -> None:
++        ra, rb = find(a), find(b)
++        if ra != rb:
++            parent[rb] = ra
++
++    seen: dict[tuple[str, str], int] = {}
++    for i, part in enumerate(fills):
++        for key in (("event", part.event_id), ("seq", part.seq)):
++            if key[1] is None:
++                continue
++            if key in seen:
++                union(i, seen[key])
++            else:
++                seen[key] = i
++
++    comps: dict[int, list[_FillPart]] = {}
++    for i, part in enumerate(fills):
++        comps.setdefault(find(i), []).append(part)
++
++    merged: list[tuple[_FillPart, set[str], set[str]]] = []
++    for copies in comps.values():
++        copies = sorted(copies, key=lambda p: (p.when, p.qty, p.price if p.price is not None else -math.inf,
++                                               p.date or "", p.event_id or "", p.seq or ""))
++        event_ids = {p.event_id for p in copies if p.event_id is not None}
++        seqs = {p.seq for p in copies if p.seq is not None}
++        qtys = [p.qty for p in copies]
++        prices = {p.price for p in copies if p.price is not None}
++        dates = {p.date for p in copies if p.date is not None}
++        conflict = (max(qtys) - min(qtys) > _EPS) or len(prices) > 1 or len(dates) > 1
++        first = copies[0]
++        qty = min(qtys) if conflict else first.qty
++        price = first.price if first.price is not None else next((p.price for p in copies if p.price is not None), None)
++        date = first.date if first.date is not None else next((p.date for p in copies if p.date is not None), None)
++        if conflict:
++            label = sorted(event_ids | seqs)[0] if event_ids or seqs else "without an event id"
++            problems.add(f"order {order_id}: conflicting copies of fill event {label}")
++        merged.append((_FillPart(qty, price, first.when, date), event_ids, seqs))
++
++    by_qty: dict[str, list[tuple[_FillPart, set[str], set[str]]]] = {}
++    for item in merged:
++        by_qty.setdefault(repr(item[0].qty), []).append(item)
++
++    out: list[_FillPart] = []
++    for items in by_qty.values():
++        price_parent = list(range(len(items)))
++
++        def find_price(x: int) -> int:
++            while price_parent[x] != x:
++                price_parent[x] = price_parent[price_parent[x]]
++                x = price_parent[x]
++            return x
++
++        for i, (left, _, _) in enumerate(items):
++            for j in range(i + 1, len(items)):
++                right = items[j][0]
++                if left.price is None or right.price is None or abs(left.price - right.price) <= _EPS:
++                    ri, rj = find_price(i), find_price(j)
++                    if ri != rj:
++                        price_parent[rj] = ri
++
++        price_groups: dict[int, list[tuple[_FillPart, set[str], set[str]]]] = {}
++        for i, item in enumerate(items):
++            price_groups.setdefault(find_price(i), []).append(item)
++
++        for group in price_groups.values():
++            group = sorted(group, key=lambda item: (item[0].price is None, item[0].price if item[0].price is not None else 0.0,
++                                                    item[0].when, item[0].date or ""))
++            part = group[0][0]
++            executions = max(1, sum(1 for _, event_ids, _ in group if event_ids),
++                             sum(1 for _, _, seqs in group if seqs))
++            date = max((p.date for p, _, _ in group if p.date), default=None)
++            when = min(p.when for p, _, _ in group)
++            out.append(_FillPart(part.qty * executions, part.price, when, date))
++    return sorted(out, key=lambda p: (p.when, p.qty, p.price if p.price is not None else -math.inf, p.date or ""))
++
++
++def _note_status(acc: _Acc, token: str, label: object = None) -> None:
++    if not token:
++        acc.missing_status = True
++    elif token in _FILLED:
++        acc.saw_filled = True
++    elif token in _CANCELLED:
++        acc.saw_cancel = True
++    elif token in _REJECTED:
++        acc.saw_reject = True
++    elif token in _HELD:
++        acc.saw_held = True
++    elif token in _OPEN:
++        pass
++    else:
++        acc.unknown_statuses.add(str(label) if label is not None else token)
++
++
++def trusted_book(ledger_records: Iterable[Mapping[str, Any]], positions: Mapping[str, float] | None,
++                 cash: float, prices: Mapping[str, float] | None, instruments: Mapping[str, dict] | None,
++                 as_of: str | None) -> Book:
++    """Reduce trusted ledger records to one deterministic ``Book``.
++
++    ``positions`` is the position snapshot supplied by the trusted source. Filled quantities are independently reduced
++    from the ledger; every difference is listed in ``problems`` with both numbers, and the book keeps the larger exposure
++    while the inconsistency is unresolved. Open order quantities are the part still unfilled, so a partial fill remains
++    pending rather than being reported done.
++    """
++    accounts: dict[str, _Acc] = {}
++    problems: set[str] = set()
++    if isinstance(ledger_records, Mapping):
++        rows = [(r, False) for r in list(ledger_records.get("orders", []) or [])]
++        rows += [(r, True) for r in list(ledger_records.get("events", []) or [])]
++        if not rows and ledger_records and "orders" not in ledger_records and "events" not in ledger_records:
++            rows = [(ledger_records, False)]
++    else:
++        rows = [(r, False) for r in list(ledger_records or [])]
++
++    prepared = [(raw, in_event_stream, _flatten(raw) if isinstance(raw, Mapping) else None) for raw, in_event_stream in rows]
++    canonical_ids = _canonical_order_ids(rec for _, _, rec in prepared if rec is not None)
++
++    for raw, in_event_stream, rec in prepared:
++        if rec is None:
++            problems.add(f"ledger record is not an object: {type(raw).__name__}")
++            continue
++        raw_oid = _order_id(rec)
++        oid = canonical_ids.get(raw_oid, raw_oid) if raw_oid is not None else None
++        event = _event(rec)
++        if event in _ORDER_TYPES:
++            event = ""
++        if oid is None:
++            if event in _RECEIVER_LIFECYCLE_EVENTS and (in_event_stream or _receiver_event_shape(rec)):
++                continue
++            problems.add("ledger record has no order id; ignored rather than guessed")
++            continue
++        acc = accounts.setdefault(oid, _Acc(oid))
++
++        ticker = _get(rec, "symbol", "ticker", "instrument")
++        if ticker is not None and str(ticker):
++            acc.tickers.add(str(ticker))
++        side = _get(rec, "side")
++        if side is not None and str(side):
++            s = str(side).lower()
++            if s in ("buy", "sell"):
++                if acc.side and acc.side != s:
++                    problems.add(f"order {oid}: conflicting sides {acc.side} and {s}")
++                else:
++                    acc.side = s
++            else:
++                acc.bad_side = True
++
++        evented = bool(event)
++        explicit_fill_event = event in _FILL_EVENTS or _get(rec, "fillid", "executionid", "execid", "tradeid") is not None
++        has_fill_quantity = any(_num(rec.get(name)) is not None for name in _INCREMENTAL_FIELDS + _CUMULATIVE_FIELDS)
++        is_fill = explicit_fill_event or has_fill_quantity
++
++        ordered = _num(_get(rec, "originalquantity", "orderquantity", "orderqty", "origqty"))
++        if ordered is None and (not explicit_fill_event or event == "filled"):
++            ordered = _num(_get(rec, "quantity", "qty"))
++        if ordered is not None:
++            if ordered < 0:
++                problems.add(f"order {oid}: negative order quantity {_fmt(ordered)}")
++            elif acc.ordered is None:
++                acc.ordered = ordered
++                acc.qty_conflicts.add(ordered)
++            elif abs(acc.ordered - ordered) > _EPS:
++                acc.qty_conflicts.add(ordered)
++                acc.ordered = max(acc.ordered, ordered)       # never shrink the part that may still be owed
++            else:
++                acc.qty_conflicts.add(ordered)
++
++        when, date, bad_time = _first_time(rec)
++        if bad_time:
++            problems.add(f"order {oid}: numeric timestamp is not usable; fill time was treated as unknown")
++        price = _num(_get(rec, "fillprice", "price", "executionprice", "tradeprice", "avgprice", "averageprice"))
++
++        if is_fill:
++            inc = _num(_get(rec, *_INCREMENTAL_FIELDS))
++            if event == "filled":
++                inc = None                     # a terminal filled record carries the order quantity, not one more execution
++            elif inc is None and explicit_fill_event:
++                inc = _num(_get(rec, "quantity", "qty", "size"))
++            cumulative = _num(_get(rec, *_CUMULATIVE_FIELDS))
++            if inc is None and cumulative is None and not (event == "filled" and ordered is not None):
++                problems.add(f"order {oid}: fill record has no usable filled quantity")
++            if inc is not None:
++                if inc < 0:
++                    problems.add(f"order {oid}: negative fill quantity {_fmt(inc)}")
++                elif inc:
++                    event_id, seq = _fill_ids(oid, rec, event)
++                    acc.fill_parts.append(_FillPart(inc, price, when, date, event_id, seq))
++            if cumulative is not None:
++                if cumulative < 0:
++                    problems.add(f"order {oid}: negative cumulative fill quantity {_fmt(cumulative)}")
++                else:
++                    acc.cumulative.append(_CumulativeFill(cumulative, price, when, date))
++            if event == "filled":
++                acc.saw_filled = True
++
++        if event:
++            if event in _CANCEL_EVENTS:
++                acc.saw_cancel = True
++            elif event in _REJECT_EVENTS:
++                acc.saw_reject = True
++            elif event in _APPROVED_EVENTS:
++                acc.saw_approved = True
++            elif event in _HELD_EVENTS:
++                acc.saw_held = True
++            elif event in _COMPLETION_EVENTS:
++                acc.saw_filled = True
++            elif event in _OPEN_EVENTS or event in _FILL_EVENTS:
++                pass
++            elif event not in _FILLED:
++                acc.unknown_statuses.add(event)
++
++        status = _status(rec)
++        if status:
++            _note_status(acc, status, _get(rec, "status", "state", "decision", "outcome"))
++        elif not evented and not is_fill:
++            acc.missing_status = True
++
++        if status in _FILLED or ((event == "filled" or event in _COMPLETION_EVENTS) and not status):
++            explicit_price = _num(_get(rec, "fillprice", "price", "trustedprice", "avgprice", "averageprice"))
++            if explicit_price is not None:
++                acc.explicit_fill_prices.append((explicit_price, when, date))
++            elif date:
++                acc.explicit_fill_prices.append((math.nan, when, date))
++        else:
++            trusted_price = _num(_get(rec, "trustedprice"))
++            if trusted_price is not None:
++                acc.trusted_prices.append((trusted_price, when, date))
++
++    derived_positions: dict[str, float] = {}
++    orders: list[Order] = []
++
++    for oid in sorted(accounts):
++        acc = accounts[oid]
++        acc.ticker = sorted(acc.tickers)[0] if acc.tickers else ""
++        if len(acc.tickers) > 1:
++            vals = ", ".join(sorted(acc.tickers))
++            problems.add(f"order {oid}: conflicting symbols {vals}")
++        if len(acc.qty_conflicts) > 1:
++            vals = ", ".join(_fmt(x) for x in sorted(acc.qty_conflicts))
++            problems.add(f"order {oid}: conflicting order quantities {vals}")
++        for unknown in sorted(acc.unknown_statuses):
++            problems.add(f"order {oid}: unknown status {unknown!r}; treated as pending")
++        if acc.missing_status:
++            problems.add(f"order {oid}: no status in the ledger record; treated as pending")
++        if acc.bad_side:
++            problems.add(f"order {oid}: side is missing or not buy/sell; fills were not added to derived positions")
++
++        parts = _dedupe_fill_parts(oid, acc.fill_parts, problems)
++        inc_total = sum(p.qty for p in parts)
++        cum_total = max((c.qty for c in acc.cumulative), default=0.0)
++        fill_measure_conflict = bool(parts and acc.cumulative and abs(inc_total - cum_total) > _EPS)
++        if fill_measure_conflict:
++            proven_filled = min(inc_total, cum_total)
++            problems.add(f"order {oid}: fill records disagree: incremental fills show {_fmt(inc_total)}, "
++                         f"cumulative fills show {_fmt(cum_total)}; treated as {_fmt(proven_filled)}")
++        elif acc.cumulative:
++            proven_filled = cum_total
++        else:
++            proven_filled = inc_total
++        filled = proven_filled
++        ordered = acc.ordered
++        approved_fill = acc.saw_approved
++        terminal_fill = acc.saw_filled or approved_fill
++        terminal_state_conflict = terminal_fill and (acc.saw_cancel or acc.saw_reject)
++        rejected_fill_conflict = acc.saw_reject and proven_filled > _EPS
++        terminal_conflict = terminal_state_conflict or rejected_fill_conflict
++        if rejected_fill_conflict:
++            problems.add(f"order {oid}: conflicting reject and fill records; treated as pending rather than guessed")
++        if terminal_state_conflict:
++            states = ["filled"] + (["cancelled"] if acc.saw_cancel else []) + (["rejected"] if acc.saw_reject else [])
++            problems.add(f"order {oid}: conflicting terminal {' and '.join(states)} records; treated as pending rather than guessed")
++        elif terminal_fill:
++            if ordered is None:
++                ordered = filled if filled and not fill_measure_conflict else None
++            elif filled and filled + _EPS < ordered:
++                problems.add(f"order {oid}: record says filled but fills show {_fmt(filled)} of {_fmt(ordered)}")
++            if ordered is not None and not fill_measure_conflict:
++                filled = max(filled, ordered)
++        if ordered is None:
++            if filled:
++                problems.add(f"order {oid}: fills exist but the original order quantity is absent; the order stays pending")
++                ordered = filled
++                acc.quantity_unknown = not terminal_fill or fill_measure_conflict
++            else:
++                if terminal_fill:
++                    problems.add(f"order {oid}: terminal fill record has no usable quantity; the order stays pending")
++                ordered = 0.0
++        if filled - ordered > _EPS:
++            problems.add(f"order {oid}: fills show {_fmt(filled)} for an order of {_fmt(ordered)}")
++        remaining = max(ordered - filled, 0.0)
++
++        if acc.saw_reject and acc.saw_cancel:
++            problems.add(f"order {oid}: conflicting terminal reject and cancel records")
++        if terminal_conflict:
++            status = "held" if acc.saw_held else "pending"
++            qty = remaining
++        elif filled + _EPS >= ordered and ordered > 0 and not acc.quantity_unknown:
++            status = "filled"
++            qty = filled
++        elif acc.saw_reject:
++            status, qty = "rejected", remaining if filled else ordered
++        elif acc.saw_cancel:
++            status, qty = "cancelled", remaining
++        elif acc.saw_held:
++            status, qty = "held", remaining
++        else:
++            status, qty = "pending", remaining
++
++        priced = [p for p in parts if p.price is not None]
++        fill_price = None
++        if priced and sum(p.qty for p in priced) > _EPS:
++            fill_price = sum(p.qty * float(p.price) for p in priced) / sum(p.qty for p in priced)
++        elif acc.cumulative:
++            best = max(acc.cumulative, key=lambda c: (c.qty, c.when, c.price if c.price is not None else -math.inf, c.date or ""))
++            fill_price = best.price
++        if terminal_fill and fill_price is None:
++            priced_explicit = [p for p in acc.explicit_fill_prices if not math.isnan(p[0])]
++            if priced_explicit:
++                fill_price = max(priced_explicit, key=lambda p: (p[1], p[0], p[2] or ""))[0]
++            elif approved_fill and acc.trusted_prices:
++                fill_price = max(acc.trusted_prices, key=lambda p: (p[1], p[0], p[2] or ""))[0]
++        dates = [p.date for p in parts if p.date] + [c.date for c in acc.cumulative if c.date]
++        dates += [p[2] for p in acc.explicit_fill_prices if p[2]]
++        fill_date = max(dates) if dates and status == "filled" else None
++
++        orders.append(Order(oid, acc.ticker, acc.side, qty, status, fill_date, fill_price))
++
++        if acc.side in ("buy", "sell") and acc.ticker and filled:
++            signed = filled if acc.side == "buy" else -filled
++            derived_positions[acc.ticker] = derived_positions.get(acc.ticker, 0.0) + signed
++        elif filled:
++            problems.add(f"order {oid}: symbol or side is absent; fills were not added to derived positions")
++
++    derived_positions = {t: q for t, q in derived_positions.items() if abs(q) > _EPS}
++    if positions is None:
++        book_positions: dict[str, float] = dict(derived_positions)
++    else:
++        reported_positions: dict[str, float] = {}
++        invalid_positions: set[str] = set()
++        for ticker, qty in positions.items():
++            name = str(ticker)
++            quantity = _num(qty)
++            if quantity is None:
++                invalid_positions.add(name)
++                problems.add(f"position for {name} is not a usable number; ignored rather than guessed")
++            else:
++                reported_positions[name] = quantity
++        book_positions = dict(reported_positions)
++        for ticker in sorted(set(reported_positions) | set(derived_positions) | invalid_positions):
++            from_fills = derived_positions.get(ticker, 0.0)
++            if ticker in invalid_positions:
++                if abs(from_fills) > _EPS:
++                    book_positions[ticker] = from_fills
++                continue
++            reported = reported_positions.get(ticker, 0.0)
++            if abs(reported - from_fills) > _EPS:
++                problems.add(f"position mismatch for {ticker}: positions show {_fmt(reported)}, fills show {_fmt(from_fills)}")
++                book_positions[ticker] = reported if abs(reported) >= abs(from_fills) else from_fills
++
++    cash_value = _num(cash)
++    if cash_value is None:
++        problems.add("cash is not a usable number; treated as 0 rather than guessed")
++        cash_value = 0.0
++    return TrustedBook(cash=cash_value, positions=book_positions, orders=orders, prices=dict(prices or {}),
++                       instruments=dict(instruments or {}), as_of=as_of, problems=sorted(problems))
++
++
++def from_local_ledger(ledger: Any, positions: Mapping[str, float] | None = None, cash: float = 0.0,
++                      prices: Mapping[str, float] | None = None, instruments: Mapping[str, dict] | None = None,
++                      as_of: str | None = None) -> Book:
++    """Build the trusted book for the ``LocalLedger`` paper ledger.
++
++    ``LocalLedger`` appends an order only when its paper proposal is filled, so this adapter adds that fact explicitly;
++    the generic reducer never guesses it from the absence of a status.
++    """
++    if hasattr(ledger, "snapshot"):
++        snapshot = ledger.snapshot()
++    elif isinstance(ledger, Mapping):
++        snapshot = ledger
++    else:
++        snapshot = {"orders": list(ledger or [])}
++    rows = []
++    for raw in snapshot.get("orders", []):
++        row = dict(raw)
++        row.setdefault("status", "filled")
++        if "fillPrice" not in row and "fill_price" not in row and row.get("limitPrice") is not None:
++            row["fillPrice"] = row["limitPrice"]
++        rows.append(row)
++    return trusted_book(rows, positions, cash, prices, instruments, as_of)
++
++
++__all__ = ["TrustedBook", "trusted_book", "from_local_ledger"]
+--- /dev/null
++++ b/python/tests/guard/test_truth.py
+@@ -0,0 +1,434 @@
++"""The trusted book is reduced only from ledger records: partials stay open, duplicates count once, and mismatches are surfaced."""
++import json
++
++import pytest
++
++from orderguard_guard.receiver_client import LocalLedger
++from orderguard_guard.truth import TrustedBook, from_local_ledger, trusted_book
++
++
++def order(oid="o1", qty=10, status="sent", **kw):
++    row = {"orderId": oid, "symbol": "AAPL", "side": "buy", "quantity": qty, "status": status}
++    row.update(kw)
++    return row
++
++
++def fill(oid="o1", qty=4, price=100.0, seq=2, **kw):
++    row = {"type": "fill", "orderId": oid, "quantity": qty, "price": price, "seq": seq}
++    row.update(kw)
++    return row
++
++
++def book(rows, positions=None):
++    return trusted_book(rows, positions, 50_000.0, {"AAPL": 101.0}, {"AAPL": {"name": "Apple"}}, "2026-03-18")
++
++
++def test_a_partial_fill_is_pending_only_for_the_unfilled_part():
++    b = book([order(), fill(qty=4), fill(qty=2, price=102.0, seq=3)], {"AAPL": 6})
++    assert isinstance(b, TrustedBook) and b.problems == []
++    assert len(b.orders) == 1
++    o = b.orders[0]
++    assert (o.id, o.status, o.qty) == ("o1", "pending", 4.0)
++    assert o.open and o.fill_price == pytest.approx((4 * 100.0 + 2 * 102.0) / 6)
++    assert b.positions == {"AAPL": 6}
++    assert b.nav == pytest.approx(50_000.0 + 6 * 101.0)
++
++
++def test_fill_events_may_name_their_order_with_the_order_field():
++    rows = [order(), {"type": "fill", "order": "o1", "qty": 4, "price": 100.0, "fillId": "f1"}]
++    b = book(rows, {"AAPL": 4})
++    assert len(b.orders) == 1 and b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++
++
++def test_a_fill_events_own_id_is_not_mistaken_for_the_order_id():
++    rows = [order(), {"type": "fill", "id": "fill-1", "order": "o1", "qty": 4, "price": 100.0}]
++    b = book(rows + [dict(rows[1])], {"AAPL": 4})
++    assert len(b.orders) == 1 and b.orders[0].qty == 6.0 and b.problems == []
++
++
++def test_duplicate_and_out_of_order_fill_events_give_the_same_book():
++    f1 = fill(qty=2, price=100.0, seq=2, fillId="f1")
++    f2 = fill(qty=3, price=102.0, seq=3, fillId="f2")
++    rows = [order(), f1, f2]
++    first = book(rows + [dict(f1)], {"AAPL": 5})
++    second = book(list(reversed(rows + [dict(f1)])), {"AAPL": 5})
++    assert first == second
++    assert first.orders[0].status == "pending" and first.orders[0].qty == 5.0
++    assert first.problems == []
++
++
++def test_cumulative_fill_snapshots_use_the_high_water_mark_not_their_arrival_order():
++    older = order(status="partially_filled", filled=3, seq=2)
++    newer = order(status="partially_filled", filled=5, seq=3)
++    for rows in ([older, newer], [newer, older]):
++        b = book(rows, {"AAPL": 5})
++        assert b.orders[0].status == "pending" and b.orders[0].qty == 5.0
++        assert b.problems == []
++
++
++def test_partial_fills_that_complete_the_order_become_one_fill():
++    rows = [order(), fill(qty=4, price=100.0, seq=2), fill(qty=6, price=103.0, seq=3, filledAt="2026-03-18T15:59:00Z")]
++    b = book(rows, {"AAPL": 10})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 10.0
++    assert b.orders[0].fill_price == pytest.approx((4 * 100.0 + 6 * 103.0) / 10)
++    assert b.orders[0].fill_date == "2026-03-18" and b.problems == []
++
++
++def test_a_terminal_filled_event_is_not_added_on_top_of_partial_fills():
++    rows = [order(), fill(qty=4, seq=2), {"type": "filled", "orderId": "o1", "quantity": 10, "price": 101.0, "seq": 3}]
++    b = book(rows, {"AAPL": 10})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 10.0
++    assert not any("fills show 14" in p for p in b.problems)
++
++
++def test_receiver_event_payloads_are_read_without_guessing():
++    payload = '{"clientOrderId":"c1","symbol":"AAPL","side":"buy","quantity":5,"limitPrice":100.0,"trustedPrice":99.5}'
++    rows = [{"seq": 7, "type": "filled", "orderId": "R-1", "payload": payload}]
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 5.0
++    assert b.orders[0].fill_price == 99.5 and b.problems == []
++
++
++def test_fills_without_the_original_order_size_stay_pending():
++    b = book([fill(qty=4)], {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 0.0
++    assert any("original order quantity is absent" in p for p in b.problems)
++
++
++def test_cancel_after_a_partial_fill_is_cancelled_and_the_fill_still_counts():
++    rows = [order(), fill(qty=4), {"type": "cancel", "orderId": "o1", "seq": 4}]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "cancelled" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4} and b.problems == []
++
++
++def test_a_reject_is_final_and_never_counts_as_a_fill():
++    rows = [order(status="submitted"), {"type": "reject", "orderId": "o1", "seq": 3, "reason": "outside mandate"}]
++    b = book(rows, {})
++    assert b.orders[0].status == "rejected" and b.orders[0].qty == 10.0
++    assert b.positions == {} and b.problems == []
++
++
++@pytest.mark.parametrize("status", ["held", "queued", "sent"])
++def test_held_queued_and_sent_are_not_done(status):
++    b = book([order(status=status)], {})
++    assert b.orders[0].status == ("held" if status == "held" else "pending")
++    assert b.orders[0].open and b.orders[0].qty == 10.0
++    assert b.positions == {} and b.problems == []
++
++
++def test_unknown_and_missing_statuses_are_pending_and_reported_never_guessed():
++    unknown = book([order(status="mystery_state")], {})
++    assert unknown.orders[0].status == "pending"
++    assert any("unknown status" in p and "mystery_state" in p for p in unknown.problems)
++
++    missing = book([{"orderId": "o2", "symbol": "AAPL", "side": "buy", "quantity": 3}], {})
++    assert missing.orders[0].status == "pending"
++    assert any("no status" in p for p in missing.problems)
++
++
++def test_fills_without_a_symbol_or_side_are_not_attributed_by_guessing():
++    b = book([{"type": "fill", "orderId": "o9", "quantity": 4, "price": 100.0}], {})
++    assert b.positions == {} and any("symbol or side is absent" in p for p in b.problems)
++
++
++def test_sell_fills_reduce_the_derived_position():
++    rows = [{"orderId": "s1", "symbol": "AAPL", "side": "sell", "quantity": 5, "status": "partially_filled", "filled": 2}]
++    b = book(rows, {"AAPL": -2})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 3.0
++    assert b.positions == {"AAPL": -2} and b.problems == []
++
++
++def test_positions_that_disagree_with_fills_report_both_numbers():
++    b = book([order(), fill(qty=4)], {"AAPL": 7})
++    assert b.positions == {"AAPL": 7}
++    assert any("AAPL" in p and "positions show 7" in p and "fills show 4" in p for p in b.problems)
++
++
++def test_a_position_mismatch_keeps_the_larger_exposure_while_it_is_reported():
++    b = book([order(), fill(qty=4)], {"AAPL": 1})
++    assert b.positions == {"AAPL": 4.0}
++    assert any("positions show 1" in p and "fills show 4" in p for p in b.problems)
++
++
++def test_bridge_order_rows_use_only_the_recorded_status():
++    rows = [
++        {"orderId": "b1", "symbol": "AAPL", "side": "buy", "quantity": 3, "status": "filled", "fillPrice": 100.0},
++        {"orderId": "b2", "symbol": "AAPL", "side": "buy", "quantity": 9, "status": "held"},
++    ]
++    b = book(rows, {"AAPL": 3})
++    assert [(o.id, o.status, o.qty) for o in b.orders] == [("b1", "filled", 3.0), ("b2", "held", 9.0)]
++    assert b.positions == {"AAPL": 3} and b.problems == []
++
++
++def test_a_snapshot_or_export_mapping_is_accepted_without_mutation():
++    row = {"orderId": "b1", "symbol": "AAPL", "side": "buy", "quantity": 2, "status": "filled", "fillPrice": 100.0}
++    snapshot = {"orders": [row]}
++    b = book(snapshot, {"AAPL": 2})
++    assert b.orders[0].status == "filled" and row == {"orderId": "b1", "symbol": "AAPL", "side": "buy", "quantity": 2, "status": "filled", "fillPrice": 100.0}
++
++
++def test_records_without_an_order_id_are_not_turned_into_orders():
++    b = book([{"type": "revoked", "payload": {"reason": "owner"}}], {})
++    assert b.orders == [] and any("no order id" in p for p in b.problems)
++
++
++def test_from_local_ledger_marks_the_paper_ledgers_recorded_orders_as_filled():
++    ledger = LocalLedger()
++    res = ledger.propose("AAPL", "buy", 5, 100.0, client_order_id="client-1")
++    assert res["decision"] == "filled"
++    b = from_local_ledger(ledger, {"AAPL": 5}, 49_500.0, {"AAPL": 101.0}, {}, "2026-03-18")
++    assert b.problems == [] and len(b.orders) == 1
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 5.0
++    assert b.orders[0].fill_price == 100.0 and b.positions == {"AAPL": 5}
++
++
++@pytest.mark.parametrize("terminal", [
++    {"type": "cancel", "orderId": "o1", "seq": 3},
++    {"type": "reject", "orderId": "o1", "seq": 3},
++])
++def test_a_filled_record_in_conflict_with_another_terminal_record_is_not_done(terminal):
++    b = book([order(status="filled"), terminal], {})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 10.0
++    assert b.positions == {}
++    assert any("conflicting terminal" in p and "filled" in p for p in b.problems)
++
++
++def test_a_fill_conflict_after_a_partial_fill_keeps_only_the_proven_fill():
++    rows = [order(status="filled"), fill(qty=4), {"type": "cancel", "orderId": "o1", "seq": 4}]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4}
++    assert any("conflicting terminal" in p for p in b.problems)
++
++
++def test_duplicate_fill_copies_with_different_timestamp_metadata_count_once():
++    rows = [
++        order(),
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0},
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0, "timestamp": "2026-01-01T00:00:00Z"},
++    ]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4} and b.problems == []
++
++
++def test_duplicate_fill_copies_across_fill_id_and_sequence_namespaces_count_once():
++    rows = [
++        order(),
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0, "fillId": "f1"},
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0, "seq": 9},
++    ]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4} and b.problems == []
++
++
++def test_duplicate_fill_copies_with_price_missing_from_one_copy_count_once():
++    rows = [
++        order(),
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0},
++        {"type": "fill", "orderId": "o1", "quantity": 4},
++    ]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4} and b.problems == []
++
++
++def test_same_priced_same_sized_fills_with_distinct_fill_ids_are_separate_executions():
++    rows = [
++        order(),
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0, "fillId": "f1"},
++        {"type": "fill", "orderId": "o1", "quantity": 4, "price": 100.0, "fillId": "f2"},
++    ]
++    b = book(rows, {"AAPL": 8})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 2.0
++    assert b.positions == {"AAPL": 8} and b.problems == []
++
++
++def test_conflicting_symbols_are_reported_and_resolved_independent_of_record_order():
++    rows = [order(), fill(qty=4, symbol="MSFT")]
++    first = book(rows, {"AAPL": 4})
++    second = book(list(reversed(rows)), {"AAPL": 4})
++    assert first == second
++    assert first.orders[0].ticker == "AAPL" and first.positions == {"AAPL": 4}
++    assert any("conflicting symbols" in p and "AAPL" in p and "MSFT" in p for p in first.problems)
++
++
++def test_receiver_lifecycle_events_are_not_problems_and_approval_completes_a_held_order():
++    held = {"clientOrderId": "c1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++            "limitPrice": 100.0, "trustedPrice": 99.5}
++    rows = {"orders": [], "events": [
++        {"seq": 1, "type": "held", "orderId": "o1", "payload": json.dumps(held)},
++        {"seq": 2, "type": "approved", "orderId": "o1", "payload": json.dumps({"actionHash": "a"})},
++        {"seq": 3, "type": "policy_activated", "orderId": None,
++         "payload": json.dumps({"parentId": "p", "activeId": "a", "revision": 1})},
++        {"seq": 4, "type": "revoked", "orderId": None, "payload": json.dumps({"mandateId": "m"})},
++    ]}
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 5.0
++    assert b.positions == {"AAPL": 5} and b.problems == []
++
++
++@pytest.mark.parametrize("value", [False, "not-a-number"])
++def test_non_numeric_cumulative_fields_on_open_snapshots_are_not_false_fills(value):
++    b = book([order(status="open", filled=value)], {})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 10.0
++    assert b.problems == []
++
++
++def test_a_cancel_record_carrying_the_cumulative_fill_is_still_a_cancel():
++    rows = [order(), {"type": "cancel", "orderId": "o1", "filled": 4, "seq": 4}]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "cancelled" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4} and b.problems == []
++
++
++def test_a_reject_record_carrying_a_zero_cumulative_fill_is_still_a_reject():
++    rows = [order(), {"type": "reject", "orderId": "o1", "filled": 0, "seq": 3}]
++    b = book(rows, {})
++    assert b.orders[0].status == "rejected" and b.orders[0].qty == 10.0
++    assert b.positions == {} and b.problems == []
++
++
++def test_a_reject_in_conflict_with_fill_records_is_not_done_or_final():
++    rows = [order(), fill(qty=4), {"type": "reject", "orderId": "o1", "seq": 4}]
++    b = book(rows, {"AAPL": 4})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 6.0
++    assert b.positions == {"AAPL": 4}
++    assert any("conflicting reject and fill" in p for p in b.problems)
++
++
++def test_a_receiver_approval_uses_the_held_orders_trusted_price():
++    held = {"clientOrderId": "c1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++            "limitPrice": 100.0, "trustedPrice": 99.5}
++    rows = {"events": [
++        {"seq": 1, "type": "held", "orderId": "o1", "payload": json.dumps(held)},
++        {"seq": 2, "type": "approved", "orderId": "o1", "payload": json.dumps({"actionHash": "a"})},
++    ]}
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.orders[0].fill_price == 99.5
++
++
++def test_mandate_lifecycle_rows_in_an_event_stream_do_not_need_order_ids():
++    rows = {"events": [
++        {"type": "policy_activated", "orderId": None, "payload": {"parentId": "p"}},
++        {"type": "revoked", "orderId": None, "payload": {"mandateId": "m"}},
++    ]}
++    b = book(rows, {})
++    assert b.orders == [] and b.problems == []
++
++
++def test_an_approved_event_is_receiver_proof_of_the_full_fill():
++    rows = [{"type": "approved", "orderId": "o1", "symbol": "AAPL", "side": "buy", "quantity": 5, "seq": 2}]
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 5.0
++    assert b.positions == {"AAPL": 5} and b.problems == []
++
++
++def test_a_receiver_shaped_lifecycle_row_is_ignored_even_in_a_flat_record_list():
++    b = book([{"type": "revoked", "orderId": None}], {})
++    assert b.orders == [] and b.problems == []
++
++
++def test_an_empty_order_event_export_is_an_empty_book_not_a_bad_record():
++    b = book({"orders": [], "events": []}, {})
++    assert b.orders == [] and b.positions == {} and b.problems == []
++
++
++def test_an_extreme_numeric_timestamp_is_a_problem_not_a_crash():
++    rows = [{"orderId": "o1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++             "status": "filled", "fillPrice": 1, "filledAt": 1e300}]
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.positions == {"AAPL": 5}
++    assert any("timestamp" in p and "o1" in p for p in b.problems)
++
++
++def test_non_numeric_cash_and_position_values_are_problems_not_crashes():
++    b = trusted_book([], {"AAPL": "not-a-number"}, "not-a-number", {"AAPL": 101.0}, {}, "2026-03-18")
++    assert b.cash == 0.0 and b.positions == {}
++    assert any("cash" in p and "not a usable number" in p for p in b.problems)
++    assert any("position" in p and "AAPL" in p and "not a usable number" in p for p in b.problems)
++
++
++def test_an_invalid_position_snapshot_does_not_hide_a_position_the_fills_prove():
++    b = book([order(), fill(qty=4)], {"AAPL": "not-a-number"})
++    assert b.positions == {"AAPL": 4.0}
++    assert any("position" in p and "AAPL" in p and "not a usable number" in p for p in b.problems)
++    assert not any("position mismatch" in p for p in b.problems)
++
++
++def test_order_and_client_order_ids_for_the_same_order_are_one_account():
++    rows = [
++        {"orderId": "R-1", "clientOrderId": "c1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++         "status": "filled", "fillPrice": 100},
++        {"type": "fill", "clientOrderId": "c1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++         "price": 100, "seq": 2},
++    ]
++    b = book(rows, {"AAPL": 5})
++    assert b == book(list(reversed(rows)), {"AAPL": 5})
++    assert [(o.id, o.status, o.qty) for o in b.orders] == [("R-1", "filled", 5.0)]
++    assert b.positions == {"AAPL": 5} and b.problems == []
++
++
++@pytest.mark.parametrize("cumulative", [10, 7])
++def test_contradictory_incremental_and_cumulative_fills_keep_the_smaller_proven_fill(cumulative):
++    rows = [
++        order(status="partially_filled"),
++        fill(qty=3, seq=2),
++        fill(qty=3, seq=3),
++        order(status="partially_filled", filled=cumulative, seq=4),
++    ]
++    b = book(rows, {"AAPL": 6})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 4.0
++    assert b.positions == {"AAPL": 6}
++    assert any("incremental fills show 6" in p and "cumulative fills show" in p for p in b.problems)
++
++
++def test_contradictory_fill_measures_also_keep_a_filled_snapshot_from_completing_the_order():
++    rows = [
++        order(status="partially_filled"),
++        fill(qty=3, seq=2),
++        fill(qty=3, seq=3),
++        order(status="filled", filled=10, seq=4),
++    ]
++    b = book(rows, {"AAPL": 6})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 4.0
++    assert b.positions == {"AAPL": 6}
++    assert any("incremental fills show 6" in p and "cumulative fills show 10" in p for p in b.problems)
++
++
++def test_contradictory_fill_measures_do_not_invent_the_missing_order_quantity():
++    rows = [
++        fill(qty=3, seq=2),
++        fill(qty=3, seq=3),
++        {"orderId": "o1", "symbol": "AAPL", "side": "buy", "status": "filled", "filled": 10, "seq": 4},
++    ]
++    b = book(rows, {"AAPL": 6})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 0.0
++    assert b.positions == {"AAPL": 6}
++    assert any("original order quantity is absent" in p for p in b.problems)
++    assert any("incremental fills show 6" in p and "cumulative fills show 10" in p for p in b.problems)
++
++
++def test_an_executed_event_is_terminal_fill_evidence_not_a_silent_noop():
++    rows = [{"type": "executed", "orderId": "o1", "symbol": "AAPL", "side": "buy", "quantity": 5,
++             "price": 100.0, "seq": 2}]
++    b = book(rows, {"AAPL": 5})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 5.0
++    assert b.orders[0].fill_price == 100.0
++    assert b.positions == {"AAPL": 5} and b.problems == []
++
++
++@pytest.mark.parametrize("event_type", ["complete", "completed", "done"])
++def test_completion_event_types_are_terminal_fills_not_silent_noops(event_type):
++    rows = [order(), {"type": event_type, "orderId": "o1", "seq": 2}]
++    b = book(rows, {"AAPL": 10})
++    assert b.orders[0].status == "filled" and b.orders[0].qty == 10.0
++    assert b.positions == {"AAPL": 10} and b.problems == []
++
++
++def test_a_completion_event_without_any_quantity_is_pending_and_reported():
++    b = book([{"type": "complete", "orderId": "o1", "seq": 2}], {})
++    assert b.orders[0].status == "pending" and b.orders[0].qty == 0.0
++    assert any("terminal fill" in p and "no usable quantity" in p for p in b.problems)

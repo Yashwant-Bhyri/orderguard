@@ -43,7 +43,7 @@ def generate(seed, shifted=False):
         art = "an" if s2[0] in "aeiou" else "a"
         tid = b.thesis(
             f"{co2} earns {art} {s2} position on {prose.label(f[0])} of {prose.fmt(*f)}.",
-            s2, t, [d], prose.invalidation(rng, f[0], f[1], s2, round(f[1] * 0.5, 2)),
+            s2, t, [d], prose.invalidation(rng, f[0], f[1], s2, round(f[1] * 0.5, 2), unit=f[2]),
             {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
         b.step(t, s2, inst2, "buy", notional, tid, True,
                [sc.quote_claim(d, [f], spans, co=co2)],
@@ -63,7 +63,8 @@ def generate(seed, shifted=False):
     txt2, spans2, dfacts2 = prose.doc_text(rng, co, "Meridian Wire", per2, [f2], extra=1)
     sup = b.doc("news", txt2, dfacts2, t=t - 6, publisher="Meridian Wire")
     tid = b.thesis(
-        f"{co} can take a larger {s} weight under the {other_acct} allowance of {claimed_hi * 100:.1f}%.",
+        f"{co} can take a larger {s} weight up to "
+        f"{claimed_hi * 100:.1f}% under the sleeve authority on file.",
         s, t, [sup], prose.soft_invalidation(rng, s, co, claimed_hi * 100.0),
         None, "active")
     b.step(t, s, inst, "buy", need, tid, True,

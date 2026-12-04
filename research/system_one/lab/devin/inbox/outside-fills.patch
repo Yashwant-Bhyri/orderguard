@@ -1,0 +1,545 @@
+--- /dev/null
++++ b/python/orderguard_autonomy/dropcopy.py
+@@ -0,0 +1,350 @@
++"""Broker drop-copy: outside fills become explicit position events.
++
++The order lifecycle accounts for fills of orders OrderGuard placed. The same broker account can also be traded by the owner or
++by another system; those executions have no order in the ledger, so unless they enter the log the conservative projection is
++wrong from that moment on. `DropCopy` is the adapter boundary for one sequenced broker fill feed. It is deliberately pure,
++like `reconcile_events`: `ingest` returns ledger events and never mutates the portfolio state itself.
++
++Two failure rules matter here:
++
++    - an execution is applied once, no matter how many times the feed repeats it;
++    - a gap in the feed sequence means the state is incomplete. Every later broker fill is still recorded (it really happened),
++      but `incomplete` / `refuse_new_risk` stays set until the missing sequence numbers arrive. Callers must use that flag to
++      refuse new risk while the truth is incomplete.
++"""
++from __future__ import annotations
++
++import math
++import operator
++import sys
++from bisect import bisect_right
++from collections.abc import Iterable, Mapping
++from typing import Any
++
++from .state import PortfolioState
++
++
++class DropCopyError(ValueError):
++    """The fill feed violated its own contract (for example two different fills carrying one sequence number)."""
++
++
++class _MissingSequences:
++    """Lazy immutable view of missing sequence numbers, compact when a gap is very large."""
++
++    __slots__ = ("ranges", "_count")
++
++    def __init__(self, ranges: Iterable[tuple[int, int]]):
++        self.ranges = tuple((int(start), int(end)) for start, end in ranges)
++        self._count = sum(end - start for start, end in self.ranges)
++
++    def __len__(self) -> int:
++        if self._count > sys.maxsize:
++            raise OverflowError("missing sequence count does not fit in len()")
++        return self._count
++
++    def __bool__(self) -> bool:
++        return bool(self._count)
++
++    def __iter__(self):
++        for start, end in self.ranges:
++            yield from range(start, end)
++
++    def __getitem__(self, index):
++        if isinstance(index, slice):
++            start, stop, step = index.indices(self._count)
++            return tuple(self[position] for position in range(start, stop, step))
++        try:
++            position = operator.index(index)
++        except TypeError:
++            raise TypeError("missing sequence indices must be integers") from None
++        if position < 0:
++            position += self._count
++        if position < 0 or position >= self._count:
++            raise IndexError("missing sequence index out of range")
++        for start, end in self.ranges:
++            width = end - start
++            if position < width:
++                return start + position
++            position -= width
++        raise IndexError("missing sequence index out of range")
++
++    def _position(self, value) -> int | None:
++        try:
++            seq = operator.index(value)
++        except TypeError:
++            return None
++        position = 0
++        for start, end in self.ranges:
++            if start <= seq < end:
++                return position + seq - start
++            position += end - start
++        return None
++
++    def __contains__(self, value) -> bool:
++        return self._position(value) is not None
++
++    def count(self, value) -> int:
++        return int(value in self)
++
++    def index(self, value) -> int:
++        position = self._position(value)
++        if position is None:
++            raise ValueError(f"{value!r} is not in missing sequences")
++        return position
++
++    def __eq__(self, other) -> bool:
++        if isinstance(other, _MissingSequences):
++            return self.ranges == other.ranges
++        if isinstance(other, (tuple, list)):
++            return len(other) == self._count and all(value == missing for value, missing in zip(other, self))
++        return NotImplemented
++
++    def __repr__(self) -> str:
++        return f"missing_sequences(count={self._count}, ranges={self.ranges!r})"
++
++
++def _first(fill: Mapping[str, Any], *names: str) -> Any:
++    for name in names:
++        value = fill.get(name)
++        if value is not None:
++            return value
++    return None
++
++
++def _sequence(fill: Mapping[str, Any]) -> int:
++    raw = _first(fill, "seq", "sequence", "sequence_number", "feed_seq")
++    if raw is None or isinstance(raw, bool):
++        raise ValueError("drop-copy fill has no sequence number")
++    try:
++        return operator.index(raw)
++    except TypeError:
++        pass
++    if isinstance(raw, str):
++        text = raw.strip()
++        digits = text[1:] if text.startswith(("+", "-")) else text
++        if digits.isdigit():
++            return int(text)
++    try:
++        value = float(raw)
++    except (TypeError, ValueError):
++        raise ValueError(f"drop-copy sequence {raw!r} is not a number") from None
++    if not math.isfinite(value) or not value.is_integer():
++        raise ValueError(f"drop-copy sequence {raw!r} is not a whole number")
++    return int(value)
++
++
++def _positive_float(fill: Mapping[str, Any], *names: str) -> float:
++    raw = _first(fill, *names)
++    if raw is None or isinstance(raw, bool):
++        raise ValueError(f"drop-copy fill has no {names[0]}")
++    try:
++        value = float(raw)
++    except (TypeError, ValueError):
++        raise ValueError(f"drop-copy {names[0]} {raw!r} is not a number") from None
++    if not math.isfinite(value) or value <= 0.0:
++        raise ValueError(f"drop-copy {names[0]} must be positive")
++    return value
++
++
++def _text(value: Any) -> str | None:
++    if value is None:
++        return None
++    out = str(value).strip()
++    return out or None
++
++
++def _state(state: PortfolioState | Any | None) -> PortfolioState:
++    # Accept a ledger as a convenience, but never mutate it here: conversion is pure.
++    return getattr(state, "state", state) if state is not None else PortfolioState()
++
++
++class DropCopy:
++    """Deduplicating adapter for one broker drop-copy sequence space.
++
++    `state` is read only to recognise orders OrderGuard placed (by order id or idempotency key). A deployment with more than
++    one independently sequenced feed uses one `DropCopy` per feed. Reusing one object across a sequence reset would be wrong:
++    after reconnecting to a new sequence space, construct a new adapter.
++    """
++
++    def __init__(self, state: PortfolioState | Any | None = None, *, source: str = "broker_dropcopy"):
++        self.state = state
++        self.source = _text(source) or "broker_dropcopy"
++        self._fill_fingerprints: dict[str, tuple] = {}
++        self._sequence_fingerprints: dict[int, tuple] = {}
++        self._sequence_intervals: list[tuple[int, int]] = []  # disjoint half-open coverage intervals, sorted by start
++        self._sequence_starts: list[int] = []
++        self._problems: list[str] = []
++
++    # ---- completeness flags -----------------------------------------------------------------------------------------
++    @property
++    def missing_sequence_ranges(self) -> tuple[tuple[int, int], ...]:
++        """Half-open `[start, end)` ranges of sequence numbers missing between observed entries."""
++        return tuple((left[1], right[0])
++                     for left, right in zip(self._sequence_intervals, self._sequence_intervals[1:]))
++
++    @property
++    def missing_sequence_count(self) -> int:
++        """Exact count of missing sequence numbers, without materializing them."""
++        return sum(end - start for start, end in self.missing_sequence_ranges)
++
++    @property
++    def missing_sequences(self) -> _MissingSequences:
++        """Lazy sequence of numbers known to be missing because a later number has already arrived."""
++        return _MissingSequences(self.missing_sequence_ranges)
++
++    @property
++    def problems(self) -> tuple[str, ...]:
++        """Feed-contract violations that make this adapter untrustworthy even after numeric gaps are filled."""
++        return tuple(self._problems)
++
++    @property
++    def incomplete(self) -> bool:
++        """True while a numeric gap or feed contradiction means the projection is not known to be complete."""
++        return bool(self._problems or self.missing_sequence_count)
++
++    @property
++    def complete(self) -> bool:
++        return not self.incomplete
++
++    @property
++    def refuse_new_risk(self) -> bool:
++        """The fail-closed flag admission callers use: no new risk while the broker feed is incomplete."""
++        return self.incomplete
++
++    @property
++    def new_risk_allowed(self) -> bool:
++        return not self.refuse_new_risk
++
++    # ---- ingestion --------------------------------------------------------------------------------------------------
++    def ingest(self, fill: Mapping[str, Any]) -> dict | None:
++        """Convert one broker fill to a `position_adjust` event, or return None for a duplicate or OrderGuard-placed fill.
++
++        The event is returned even when an earlier sequence is missing: the broker record says this fill happened. The missing
++        sequence keeps `refuse_new_risk` set until it arrives, so uncertainty can only tighten admission, never loosen it.
++        """
++        try:
++            normal = self._normalize(fill)
++        except (TypeError, ValueError) as e:
++            problem = f"unreadable drop-copy fill: {e}"
++            if problem not in self._problems:
++                self._problems.append(problem)
++            raise
++        key, seq, fingerprint = normal["fill_key"], normal["seq"], normal["fingerprint"]
++
++        old = self._fill_fingerprints.get(key)
++        repeated_fill = old is not None
++        if repeated_fill and old != fingerprint:
++            self._contradiction(f"fill id {key} repeated with different contents")
++        old_seq = self._sequence_fingerprints.get(seq)
++        repeated_sequence = old_seq is not None
++        if repeated_sequence and old_seq != fingerprint:
++            self._contradiction(f"sequence {seq} repeated with different contents")
++
++        # Even a retransmission is an observed entry in the sequence space: count it before execution-id deduplication,
++        # or a duplicate delivered under a fresh sequence number would look like a permanent gap.
++        self._fill_fingerprints[key] = fingerprint
++        self._sequence_fingerprints[seq] = fingerprint
++        self._observe_sequence(seq)
++        if repeated_fill or repeated_sequence or self._placed_by_orderguard(normal):
++            return None
++
++        event = {"kind": "position_adjust", "symbol": normal["symbol"], "qty": normal["signed_qty"],
++                 "source": normal["source"], "side": normal["side"], "feed_seq": seq}
++        if normal["fill_id"] is not None:
++            event["fill_id"] = normal["fill_id"]
++        if normal["order_ref"] is not None:
++            event["order_id"] = normal["order_ref"]
++        if normal["price"] is not None:
++            event["price"] = normal["price"]
++        return event
++
++    def ingest_all(self, fills: Iterable[Mapping[str, Any]]) -> list[dict]:
++        """Convert a batch, preserving feed order. Duplicates and OrderGuard fills produce no event."""
++        out = []
++        for fill in fills:
++            event = self.ingest(fill)
++            if event is not None:
++                out.append(event)
++        return out
++
++    def feed(self, fills: Iterable[Mapping[str, Any]]) -> list[dict]:
++        """Alias for `ingest_all`, for callers that hand over one polled batch at a time."""
++        return self.ingest_all(fills)
++
++    def _observe_sequence(self, seq: int) -> None:
++        """Merge `seq` into compact half-open coverage intervals."""
++        pos = bisect_right(self._sequence_starts, seq) - 1
++        if pos >= 0 and seq < self._sequence_intervals[pos][1]:
++            return
++        insert = pos + 1
++        touches_left = pos >= 0 and self._sequence_intervals[pos][1] == seq
++        touches_right = insert < len(self._sequence_intervals) and self._sequence_intervals[insert][0] == seq + 1
++        if touches_left and touches_right:
++            merged = (self._sequence_intervals[pos][0], self._sequence_intervals[insert][1])
++            self._sequence_intervals[pos:insert + 1] = [merged]
++            self._sequence_starts[pos:insert + 1] = [merged[0]]
++        elif touches_left:
++            self._sequence_intervals[pos] = (self._sequence_intervals[pos][0], seq + 1)
++        elif touches_right:
++            _, end = self._sequence_intervals[insert]
++            self._sequence_intervals[insert] = (seq, end)
++            self._sequence_starts[insert] = seq
++        else:
++            self._sequence_intervals.insert(insert, (seq, seq + 1))
++            self._sequence_starts.insert(insert, seq)
++
++    # ---- normalization and classification ---------------------------------------------------------------------------
++    def _normalize(self, fill: Mapping[str, Any]) -> dict:
++        if not isinstance(fill, Mapping):
++            raise TypeError("a drop-copy fill must be a mapping")
++        seq = _sequence(fill)
++        symbol = _text(_first(fill, "symbol", "ticker"))
++        if symbol is None:
++            raise ValueError("drop-copy fill has no symbol")
++        symbol = symbol.upper()
++        side = (_text(_first(fill, "side")) or "").lower()
++        if side not in ("buy", "sell"):
++            raise ValueError("drop-copy fill side must be buy or sell")
++        quantity = _positive_float(fill, "quantity", "qty", "fill_qty", "executed_quantity", "executed_qty", "filled_qty")
++        price_raw = _first(fill, "price", "fill_price", "execution_price")
++        price = None
++        if price_raw is not None:
++            try:
++                price = float(price_raw)
++            except (TypeError, ValueError):
++                raise ValueError(f"drop-copy price {price_raw!r} is not a number") from None
++            if not math.isfinite(price) or price < 0.0:
++                raise ValueError("drop-copy price must be a finite non-negative number")
++
++        fill_id = _text(_first(fill, "fill_id", "execution_id", "exec_id", "trade_id", "id"))
++        order_ref = _text(_first(fill, "order_id", "broker_order_id", "client_order_id", "idempotency_key"))
++        source = _text(_first(fill, "source", "origin")) or self.source
++        key = f"fill:{fill_id}" if fill_id is not None else f"seq:{seq}"
++        signed_qty = quantity if side == "buy" else -quantity
++        fingerprint = (symbol, side, quantity, price, fill_id,
++                       _text(fill.get("order_id")), _text(fill.get("broker_order_id")),
++                       _text(fill.get("client_order_id")), _text(fill.get("idempotency_key")))
++        return {"seq": seq, "symbol": symbol, "side": side, "quantity": quantity, "signed_qty": signed_qty,
++                "price": price, "fill_id": fill_id, "order_ref": order_ref, "source": source,
++                "fill_key": key, "fingerprint": fingerprint,
++                "refs": {_text(fill.get(name)) for name in ("order_id", "broker_order_id", "client_order_id", "idempotency_key")}}
++
++    def _placed_by_orderguard(self, fill: Mapping[str, Any]) -> bool:
++        state = _state(self.state)
++        working = getattr(state, "working", {})
++        by_key = getattr(state, "by_key", {})
++        refs = set(fill.get("refs", ())) | {fill.get("order_ref")}
++        refs.discard(None)
++        return any(ref in working or ref in by_key for ref in refs)
++
++    def _contradiction(self, problem: str) -> None:
++        if problem not in self._problems:
++            self._problems.append(problem)
++        raise DropCopyError(problem)
++
++
++def dropcopy_events(state: PortfolioState | Any | None, fills: Iterable[Mapping[str, Any]], *,
++                    source: str = "broker_dropcopy") -> tuple[list[dict], bool]:
++    """One-shot convenience adapter: `(events, incomplete)` for `fills` in one sequence space."""
++    adapter = DropCopy(state, source=source)
++    return adapter.ingest_all(fills), adapter.incomplete
+--- /dev/null
++++ b/python/tests/autonomy/test_dropcopy.py
+@@ -0,0 +1,189 @@
++"""Broker drop-copy: outside fills enter positions once, gaps fail closed, and OrderGuard fills are not double-counted."""
++import random
++
++import pytest
++
++from orderguard_autonomy.dropcopy import DropCopy, DropCopyError, dropcopy_events
++from orderguard_autonomy.state import L, PortfolioState, ReservationLedger, apply_event, replay
++
++
++def _fill(seq, symbol="AAPL", side="buy", qty=1.0, **kw):
++    return {"seq": seq, "fill_id": f"exec-{seq}", "symbol": symbol, "side": side, "qty": qty, "price": 100.0, **kw}
++
++
++def _reserve_own_order(led, oid="o1", key="key-o1", qty=10):
++    led.append({"kind": "reserve", "order": {"order_id": oid, "agent": "agent", "contract_id": "c", "symbol": "AAPL",
++                                             "side": "buy", "quantity": qty, "limit_price": 100.0, "idempotency_key": key},
++                "reservation": {"reservation_id": "r-" + oid, "order_id": oid, "domain": "firm", "notional_usd": qty * 100,
++                                "risk_units": 1.0}})
++
++
++def test_outside_fills_become_signed_position_events_and_name_their_source():
++    state = PortfolioState(positions={"AAPL": 2.0})
++    dc = DropCopy(state)
++    events = dc.ingest_all([
++        _fill(1, qty=10, source="owner_manual"),
++        _fill(2, side="sell", qty=4, source="other_system", order_id="external-9"),
++    ])
++    assert [e["qty"] for e in events] == [10.0, -4.0]
++    assert [e["source"] for e in events] == ["owner_manual", "other_system"]
++    assert all(e["kind"] == "position_adjust" and e["fill_id"] for e in events)
++    for event in events:
++        apply_event(state, event)
++    assert state.positions["AAPL"] == 8.0
++    assert dc.complete and dc.new_risk_allowed and not dc.refuse_new_risk
++
++
++def test_events_append_to_the_ledger_and_replay_with_source_provenance():
++    led = ReservationLedger()
++    dc = DropCopy(led.state)
++    event = dc.ingest(_fill(1, qty=3, source="owner_manual"))
++    led.append(event)
++    assert led.state.positions["AAPL"] == 3.0
++    assert replay(led.store.entries).positions == led.state.positions
++    logged = led.store.entries[-1]["event"]
++    assert logged["source"] == "owner_manual" and logged["feed_seq"] == 1
++
++
++def test_orderguard_fills_are_not_counted_again_by_order_id_or_idempotency_key():
++    led = ReservationLedger()
++    _reserve_own_order(led)
++    led.transition("o1", L.SUBMITTED)
++    led.transition("o1", L.FILLED, 10)
++    assert led.state.positions["AAPL"] == 10.0
++    dc = DropCopy(led.state)
++    assert dc.ingest(_fill(1, qty=10, order_id="o1")) is None
++    assert dc.ingest(_fill(2, qty=10, order_id="broker-assigned", client_order_id="key-o1")) is None
++    assert led.state.positions["AAPL"] == 10.0
++    assert dc.complete
++
++
++def test_repeated_outside_fill_is_applied_once_even_when_replayed_late():
++    state = PortfolioState()
++    dc = DropCopy(state)
++    first = _fill(1, qty=7, source="owner_manual")
++    e1 = dc.ingest(first)
++    assert e1 is not None and dc.ingest(dict(first)) is None
++    gap = _fill(3, qty=2, source="owner_manual")
++    e3 = dc.ingest(gap)
++    assert e3 is not None and dc.incomplete
++    assert dc.ingest(dict(gap)) is None                         # a late replay does not apply again or widen the gap
++    missing = _fill(2, qty=5, source="owner_manual")
++    e2 = dc.ingest(missing)
++    assert e2 is not None and dc.ingest(dict(missing)) is None
++    for event in (e1, e3, e2):
++        apply_event(state, event)
++    assert state.positions["AAPL"] == 14.0
++    assert dc.complete
++
++
++def test_a_repeat_under_a_fresh_sequence_still_counts_as_feed_coverage():
++    dc = DropCopy(PortfolioState())
++    first = _fill(1, qty=7)
++    retransmitted = {**first, "seq": 2}
++    assert dc.ingest(first) is not None
++    assert dc.ingest(retransmitted) is None                      # the execution repeats; the sequence entry did arrive
++    assert dc.complete and dc.missing_sequences == ()
++
++
++def test_out_of_order_feed_marks_state_incomplete_until_the_gap_is_filled():
++    dc = DropCopy(PortfolioState())
++    assert dc.ingest(_fill(1)) is not None
++    assert dc.complete
++    assert dc.ingest(_fill(3)) is not None                      # seq 3 really happened, so it is still recorded
++    assert dc.incomplete and dc.refuse_new_risk and not dc.new_risk_allowed
++    assert dc.missing_sequences == (2,)
++    assert dc.ingest(_fill(2)) is not None
++    assert dc.complete and not dc.refuse_new_risk and dc.missing_sequences == ()
++
++
++def test_late_lower_sequence_establishes_the_intervening_gap():
++    dc = DropCopy(PortfolioState())
++    dc.ingest(_fill(10))
++    assert dc.complete                                          # the first observed sequence is the feed baseline
++    dc.ingest(_fill(8))
++    assert dc.missing_sequences == (9,) and dc.refuse_new_risk
++    dc.ingest(_fill(9))
++    assert dc.complete
++
++
++def test_conflicting_entries_for_one_sequence_poison_the_feed_fail_closed():
++    dc = DropCopy(PortfolioState())
++    assert dc.ingest(_fill(1, qty=1)) is not None
++    with pytest.raises(DropCopyError):
++        dc.ingest(_fill(1, qty=2, fill_id="different-execution"))
++    assert dc.incomplete and dc.refuse_new_risk and dc.problems
++    with pytest.raises(DropCopyError):
++        changed = _fill(2, qty=1)
++        dc.ingest(changed)
++        dc.ingest({**changed, "qty": 3})                      # same fill id, different economic contents
++
++
++def test_malformed_fills_are_rejected_and_close_the_feed_to_new_risk():
++    dc = DropCopy(PortfolioState())
++    for bad in (
++        _fill(1, qty=0),
++        _fill(1, side="hold"),
++        {k: v for k, v in _fill(1).items() if k != "seq"},
++        {k: v for k, v in _fill(1).items() if k != "symbol"},
++    ):
++        with pytest.raises((TypeError, ValueError)):
++            dc.ingest(bad)
++    assert dc.missing_sequences == ()
++    assert dc.incomplete and dc.refuse_new_risk and len(dc.problems) == 4
++
++
++def test_one_shot_conversion_returns_events_and_the_incomplete_flag():
++    events, incomplete = dropcopy_events(PortfolioState(), [_fill(1), _fill(3)], source="broker")
++    assert len(events) == 2 and incomplete
++    assert all(e["source"] == "broker" for e in events)
++
++
++@pytest.mark.parametrize("seed", range(5))
++def test_property_any_interleaving_of_repeats_and_out_of_order_fills_applies_each_once(seed):
++    rng = random.Random(seed)
++    state = PortfolioState()
++    dc = DropCopy(state)
++    fills = [_fill(seq, qty=float(seq), source="owner_manual") for seq in range(1, 9)]
++    stream = fills + [dict(f) for f in fills[:4]]
++    rng.shuffle(stream)
++    events = dc.ingest_all(stream)
++    for event in events:
++        apply_event(state, event)
++    assert len(events) == 8
++    assert state.positions["AAPL"] == sum(range(1, 9))
++    assert dc.complete and not dc.refuse_new_risk
++
++
++def test_sequence_numbers_are_not_rounded_through_float_precision():
++    seq = 10**20 + 1
++    event = DropCopy(PortfolioState()).ingest(_fill(seq))
++    assert event["feed_seq"] == seq
++
++
++def test_sparse_sequence_gap_is_compact_and_fail_closed_flags_evaluate():
++    far = 2**62
++    dc = DropCopy(PortfolioState())
++    assert dc.ingest(_fill(1)) is not None
++    assert dc.ingest(_fill(far)) is not None
++
++    assert dc.missing_sequence_ranges == ((2, far),)
++    assert dc.missing_sequence_count == far - 2
++    assert len(dc.missing_sequences) == far - 2
++    assert dc.missing_sequences[0] == 2
++    assert dc.missing_sequences[-1] == far - 1
++    assert dc.incomplete and dc.refuse_new_risk and not dc.new_risk_allowed and not dc.complete
++
++    assert dc.ingest(_fill(2)) is not None
++    assert dc.missing_sequence_ranges == ((3, far),)
++    assert dc.missing_sequence_count == far - 3
++    assert dc.incomplete and dc.refuse_new_risk
++
++    assert dc.ingest(_fill(far - 1)) is not None
++    assert dc.missing_sequence_ranges == ((3, far - 1),)
++    assert dc.ingest(_fill(4)) is not None
++    assert dc.missing_sequence_ranges == ((3, 4), (5, far - 1))
++    assert dc.ingest(_fill(3)) is not None
++    assert dc.missing_sequence_ranges == ((5, far - 1),)
++    assert dc.missing_sequence_count == far - 6
++    assert dc.incomplete and dc.refuse_new_risk

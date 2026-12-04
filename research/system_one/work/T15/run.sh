@@ -4,6 +4,10 @@ set -euo pipefail
 TASK_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$TASK_DIR/../.."
 
+# Make og_s1 importable without relying on the runner-injected PYTHONPATH:
+# `cd` above puts us at the system_one root, so `$PWD` is the package parent.
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+
 # Never write bytecode: compiled files embed the absolute workspace path.
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -13,6 +17,13 @@ LOCK="$CAPTURES/.lock"
 
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 CAPTURE="$CAPTURES/$RUN_ID.log"
+# A failed run must not leave a traceback capture behind: a Python traceback
+# embeds an absolute workspace path, and the artifact scan would then fail on
+# that stale file for every later run.  Collect into a dot-prefixed partial and
+# publish it only after the whole bench passes.  The EXIT trap removes the
+# partial on any failure, including a test failure.
+PARTIAL="$CAPTURES/.$RUN_ID.partial.log"
+SUCCESS=0
 
 # Acquire the capture lock.  A run killed with SIGKILL leaves the directory
 # behind, so a lock is honored only while the PID recorded inside it is alive.
@@ -45,7 +56,12 @@ acquire_lock() {
 if ! acquire_lock; then
     exit 75
 fi
-cleanup() { rm -rf "$LOCK"; }
+cleanup() {
+    rm -rf "$LOCK"
+    if [ "$SUCCESS" -ne 1 ]; then
+        rm -f "$PARTIAL"
+    fi
+}
 trap cleanup EXIT INT TERM
 
 if [ -x .venv/bin/python ]; then
@@ -78,9 +94,17 @@ find "$TASK_DIR" og_s1 -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev
     echo "== artifact check (absolute home paths, oversized files) =="
     "$PY" work/T15/check_artifacts.py
 
+    echo "== report verification (every table row vs the capture) =="
+    "$PY" work/T15/verify_report.py --capture "$PARTIAL"
+
     echo "capture_file ${CAPTURE#"$TASK_DIR"/}"
     echo "== end captured run $RUN_ID =="
-} 2>&1 | tee "$CAPTURE"
+} 2>&1 | tee "$PARTIAL"
+
+# Publish only a fully verified capture.  Until this move the run is not
+# reproducible evidence and the EXIT trap deletes it on failure.
+mv "$PARTIAL" "$CAPTURE"
+SUCCESS=1
 
 # One pointer line per clean capture; the per-run file is the immutable record.
 # Never write an index line with an empty hash if the interpreter is killed

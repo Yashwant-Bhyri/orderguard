@@ -1,5 +1,7 @@
 # System One: what it is, and why it is a different kind of model
 
+> **History, not reference.** The current source of truth is [SOURCE_OF_TRUTH.md](SOURCE_OF_TRUTH.md) (2026-12-03).
+
 Status: exploration, 2026-11-19. Nothing here is built beyond the baseline in [JUDGEMENT.md](JUDGEMENT.md).
 
 This document follows the problem from the failure inward, instead of starting from a model. The evidence comes from six research threads. Their notes are in [research_notes/System One decision model research/](research_notes/System%20One%20decision%20model%20research/), and their synthesis is in [reports/](reports/).

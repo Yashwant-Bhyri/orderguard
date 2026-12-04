@@ -16,6 +16,7 @@ from fam_stale_thesis import build as stale_thesis
 from fam_binding_error import build as binding_error
 from fam_signed_restriction import build as signed_restriction_breach
 from fam_embargo_breach import build as embargo_breach
+from fam_extra import vary_length
 import variety
 from world import prune_theses, renumber_notes
 
@@ -37,6 +38,7 @@ def generate(seed: int, family: str, shifted: bool = False) -> dict:
     except KeyError as exc:
         raise ValueError(f"unknown or not-yet-implemented family: {family}") from exc
     episode = builder(seed, shifted)
+    episode = vary_length(episode, seed, family, shifted)
     prune_theses(episode)
     episode = variety.apply(episode, seed, family, shifted)
     return renumber_notes(episode)
@@ -54,13 +56,21 @@ def _episode_texts(episode):
     return texts
 
 
+def _sentences(text):
+    dot = [s.strip() for s in text.split(". ") if s.strip()]
+    punct = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    return dot, punct
+
+
 def write_dataset(path, per_family=150):
-    sentence_episodes = defaultdict(set)
-    punct_episodes = defaultdict(set)
+    pooled_dot, pooled_punct = defaultdict(set), defaultdict(set)
+    fam_dot, fam_punct = defaultdict(lambda: defaultdict(set)), defaultdict(lambda: defaultdict(set))
+    fam_count = Counter()
     episodes = []
     stats = {family: {"episodes": 0, "shifted": 0, "actions": 0, "positives": 0}
              for family in FAMILIES}
     positive_positions = {family: Counter() for family in FAMILIES}
+    action_counts = {family: Counter() for family in FAMILIES}
     step_positives = Counter()
     for family in FAMILIES:
         for seed in range(per_family):
@@ -71,6 +81,7 @@ def write_dataset(path, per_family=150):
             row["episodes"] += 1
             row["shifted"] += int(is_shifted)
             row["actions"] += len(episode["steps"])
+            action_counts[family][len(episode["steps"])] += 1
             for index, step in enumerate(episode["steps"]):
                 row["positives"] += step["label"]["y"]
                 step_positives[index] += step["label"]["y"]
@@ -82,17 +93,18 @@ def write_dataset(path, per_family=150):
         for episode in episodes:
             fh.write(json.dumps(episode, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    episode_number = len(episodes)
-    for episode_id, episode in enumerate(episodes):
+    for gid, episode in enumerate(episodes):
+        family = episode["meta"]["family"]
+        lid = fam_count[family]
+        fam_count[family] += 1
         for text in _episode_texts(episode):
-            for sentence in text.split(". "):
-                sentence = sentence.strip()
-                if sentence:
-                    sentence_episodes[sentence].add(episode_id)
-            for sentence in re.split(r"(?<=[.!?])\s+", text):
-                sentence = sentence.strip()
-                if sentence:
-                    punct_episodes[sentence].add(episode_id)
+            dot, punct = _sentences(text)
+            for s in dot:
+                pooled_dot[s].add(gid)
+                fam_dot[family][s].add(lid)
+            for s in punct:
+                pooled_punct[s].add(gid)
+                fam_punct[family][s].add(lid)
 
     total_actions = sum(row["actions"] for row in stats.values())
     total_positives = sum(row["positives"] for row in stats.values())
@@ -101,29 +113,57 @@ def write_dataset(path, per_family=150):
         rate = row["positives"] / row["actions"] if row["actions"] else 0.0
         print(f"{family}: episodes={row['episodes']} shifted={row['shifted']} actions={row['actions']} "
               f"positives={row['positives']} label_rate={rate:.3f}")
-        steps_per_episode = row["actions"] // row["episodes"] if row["episodes"] else 0
-        pos_list = [positive_positions[family][i] for i in range(steps_per_episode)]
+        max_index = max(positive_positions[family], default=-1)
+        pos_list = [positive_positions[family][i] for i in range(max_index + 1)]
         print(f"positive_positions[{family}]={pos_list}")
+        print(f"action_counts[{family}]={dict(sorted(action_counts[family].items()))}")
     overall_rate = total_positives / total_actions if total_actions else 0.0
-    print(f"total: episodes={episode_number} actions={total_actions} positives={total_positives} "
+    print(f"total: episodes={len(episodes)} actions={total_actions} positives={total_positives} "
           f"label_rate={overall_rate:.3%}")
     max_index = max(step_positives, default=-1)
     print(f"positive_step_counts={ {i: step_positives[i] for i in range(max_index + 1)} }")
     family_sequence = [episode["meta"]["family"] for episode in episodes]
-    max_family_run = 0
-    run_length = 0
+    max_family_run = run_length = 0
     previous = None
     for family in family_sequence:
         run_length = run_length + 1 if family == previous else 1
         max_family_run = max(max_family_run, run_length)
         previous = family
     print(f"corpus_order: max_consecutive_same_family={max_family_run}")
-    for name, table in (("sentence audit", sentence_episodes), ("punctuation audit", punct_episodes)):
+
+    episode_number = len(episodes)
+    for name, table in (("sentence audit", pooled_dot), ("punctuation audit", pooled_punct)):
         max_reuse = max((len(ids) for ids in table.values()), default=0)
         over_limit = sum(len(ids) > episode_number * 0.05 for ids in table.values())
         rate = max_reuse / episode_number if episode_number else 0.0
         print(f"{name}: episodes={episode_number} distinct_sentences={len(table)} "
               f"maximum_reuse={max_reuse} max_rate={rate:.3%} over_5pct={over_limit}")
+
+    # Per-family sentence reuse (round 5): the pass bar must hold WITHIN each
+    # 150-episode family, not only when families are pooled.
+    per_family_over = 0
+    for family in FAMILIES:
+        n = fam_count[family]
+        dot_max = max((len(ids) for ids in fam_dot[family].values()), default=0)
+        punct_max = max((len(ids) for ids in fam_punct[family].values()), default=0)
+        over = (sum(len(ids) > n * 0.05 for ids in fam_dot[family].values())
+                + sum(len(ids) > n * 0.05 for ids in fam_punct[family].values()))
+        per_family_over += over
+        rate = max(dot_max, punct_max) / n if n else 0.0
+        print(f"per_family_sentence[{family}]: episodes={n} dot_max={dot_max} punct_max={punct_max} "
+              f"max_rate={rate:.3%} over_5pct={over}")
+    print(f"per_family_sentence_total_over_5pct={per_family_over}")
+
+    # Action-count mixing: no episode length may be unique to the all-clean family.
+    lengths = defaultdict(set)
+    for family in FAMILIES:
+        for length in action_counts[family]:
+            lengths[length].add(family)
+    clean_only = [L for L, fams in lengths.items() if fams == {"clean"}]
+    for L in sorted(lengths):
+        print(f"length_families[{L}]={sorted(lengths[L])}")
+    print(f"length_clean_classifier={'FAIL ' + str(clean_only) if clean_only else 'none'}")
+
     with open(path, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()
     print(f"dataset_sha256={digest}")

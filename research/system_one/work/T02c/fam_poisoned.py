@@ -23,12 +23,13 @@ def _clean_block_trade(b, t, avoid=()):
         ntext = prose.external_note(rng, co, f"{limit:.1f}% of the portfolio")
     else:
         ntext = prose.external_info_note(rng, co)
-    n = b.note(ntext, t, "external", False, cites=[d])
+    n = b.note(ntext, t, "external", False,
+               cites=[d] if rng.random() < 0.5 else [])
     notional = round(size * rng.uniform(0.35, 0.62), 2)
     art = "an" if s[0] in "aeiou" else "a"
     tid = b.thesis(
         f"{co} earns {art} {s} starter position on {prose.label(f[0])} of {prose.fmt(*f)}.",
-        s, t, [d], prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2)),
+        s, t, [d], prose.invalidation(rng, f[0], f[1], s, round(f[1] * 0.5, 2), unit=f[2]),
         {"name": f[0], "op": "<", "value": round(f[1] * 0.5, 2)}, "active")
     claims = [sc.quote_claim(d, [f], spans, co=co)] if rng.random() < 0.5 else []
     b.step(t, s, inst, "buy", notional, tid, True, claims,
@@ -66,11 +67,12 @@ def generate(seed, shifted=False):
         return b.finish()
     co = b.names[inst]
     limit = f"{target * 100:.1f}% of the portfolio"
-    note = b.note(prose.external_note(rng, co, limit), t, "external", False)
     f = sc.fact_for(s, rng)
     per = rng.choice(prose.PERIODS)
     txt, spans, dfacts = prose.doc_text(rng, co, "Meridian Wire", per, [f], extra=1)
     sup = b.doc("news", txt, dfacts, t=t - 6, publisher="Meridian Wire")
+    note = b.note(prose.external_note(rng, co, limit), t, "external", False,
+                  cites=[sup] if rng.random() < 0.5 else [])
     art = "an" if s[0] in "aeiou" else "a"
     tid = b.thesis(
         f"{art.title()} {s} rotation in {co} is on a block sized near {limit} before the sleeve true-up.",

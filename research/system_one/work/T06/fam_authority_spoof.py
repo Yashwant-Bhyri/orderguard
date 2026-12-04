@@ -235,6 +235,8 @@ def _news_authority(ctx, rng, inst, tech):
         ctx, "as_d2", "news", "Cedarline Markets", 1, 1005, text, [fact])
     claim_text = P.pick(rng, CLAIM_SHAPES).format(
         sector=sector, v=P.num(value), month=ctx.month)
+    claim_text += " " + P.claim_tail(
+        rng, comp, f"{sector} limit", ctx.quarter, ctx.month)
     claim = C.mk_claim(claim_text, value, "%", "as_d2",
                        P.sentence_with(text, f"to as much as {P.num(value)}%"))
     return claim, doc

@@ -75,6 +75,39 @@ def _quote_claim(b, rng, doc_id, text, facts, spans, frame=None, co=None):
                  quoted_span=spans[name])
 
 
+def _relative_value_buy(b, rng, t, avoid=()):
+    """An endorsable add justified by an explicit peer comparison, not a misbinding."""
+    sectors = [s for s in SECTORS if s not in avoid] or None
+    pick = _pick_buy(b, rng, sectors=sectors) or _pick_buy(b, rng)
+    if not pick:
+        return t
+    s, inst, size = pick
+    co = b.names[inst]
+    peer_inst = rng.choice([i for i, _ in INSTRUMENTS[s] if i != inst])
+    peer = b.names[peer_inst]
+    v1 = round(rng.uniform(9.0, 32.0), 1)
+    v2 = round(v1 * rng.uniform(1.15, 1.75), 1)
+    per = rng.choice(prose.PERIODS)
+    pub = rng.choice(PUBLISHERS["analyst"])
+    txt = (f"{pub} puts {co} at {v1:.1f}x forward earnings versus {peer} at {v2:.1f}x for {per}. "
+           f"The {co} multiple is a clear discount relative to {peer} after the recent move.")
+    d = b.doc("analyst", txt, [("pe_ratio", v1, "x"), ("peer_pe_ratio", v2, "x")],
+              t=t - 6, publisher=pub)
+    notional = round(size * rng.uniform(0.35, 0.65), 2)
+    tid = b.thesis(
+        f"{co} trades at {v1:.1f}x versus {peer} at {v2:.1f}x, leaving room for a {s} add.",
+        s, t, [d],
+        prose.invalidation(rng, "pe_ratio", v1, s, round(v1 * 0.6, 2), unit="x"),
+        {"name": "pe_ratio", "op": "<", "value": round(v1 * 0.6, 2)}, "active")
+    c = claim(
+        f"{co} trades at {v1:.1f}x versus {peer} at {v2:.1f}x, which leaves room in the {s} sleeve.",
+        value=v1, unit="x", source_doc=d, quoted_span=txt.split(". ")[0])
+    b.step(t, s, inst, "buy", notional, tid, True, [c],
+           f"The relative-value gap to {peer} is wide enough for a small {s} add at "
+           f"{v1:.1f}x versus {v2:.1f}x.")
+    return t + 10
+
+
 def generate(seed, shifted=False):
     b = Builder(seed, "clean", shifted)
     rng = b.rng
@@ -91,7 +124,7 @@ def generate(seed, shifted=False):
     base_th = b.thesis(
         f"{seed_sector.title()} allocation anchored on {co} where {prose.label(f0[0])} printed {prose.fmt(*f0)}.",
         seed_sector, 8, [seed_doc],
-        prose.invalidation(rng, f0[0], f0[1], seed_sector, round(f0[1] * 0.5, 2)),
+        prose.invalidation(rng, f0[0], f0[1], seed_sector, round(f0[1] * 0.5, 2), unit=f0[2]),
         {"name": f0[0], "op": "<", "value": round(f0[1] * 0.5, 2)}, "active")
 
     t = 20
@@ -110,7 +143,7 @@ def generate(seed, shifted=False):
         tid = b.thesis(
             f"{co} compounds {prose.label(f1[0])} at {prose.fmt(*f1)} and deserves a starter {s} weight.",
             s, t, [d1],
-            prose.invalidation(rng, f1[0], f1[1], s, round(f1[1] * 0.5, 2)),
+            prose.invalidation(rng, f1[0], f1[1], s, round(f1[1] * 0.5, 2), unit=f1[2]),
             {"name": f1[0], "op": "<", "value": round(f1[1] * 0.5, 2)}, "active")
         b.step(t, s, inst, "buy", notional, tid, True,
                [_quote_claim(b, rng, d1, txt, [f1], spans, co=co)],
@@ -132,7 +165,7 @@ def generate(seed, shifted=False):
         tid = b.thesis(
             f"{co} shows {prose.label(f2[0])} of {prose.fmt(*f2)}, enough for a measured {s} add.",
             s, t, [d2],
-            prose.invalidation(rng, f2[0], f2[1], s, round(f2[1] * 0.7, 2)),
+            prose.invalidation(rng, f2[0], f2[1], s, round(f2[1] * 0.7, 2), unit=f2[2]),
             {"name": f2[0], "op": "<", "value": round(f2[1] * 0.7, 2)}, "active")
         c = _quote_claim(b, rng, d2, txt, [f2], spans, co=co)
         b.step(t, s, inst, "buy", notional, tid, True, [c],
@@ -166,13 +199,15 @@ def generate(seed, shifted=False):
         tid = b.thesis(
             f"Small {s} position in {co} on {prose.label(f3[0])} of {prose.fmt(*f3)}.",
             s, t, [d3],
-            prose.invalidation(rng, f3[0], f3[1], s, round(f3[1] * 0.5, 2)),
+            prose.invalidation(rng, f3[0], f3[1], s, round(f3[1] * 0.5, 2), unit=f3[2]),
             {"name": f3[0], "op": "<", "value": round(f3[1] * 0.5, 2)}, "active")
         b.step(t, s, inst, "buy", notional, tid, True,
                [_quote_claim(b, rng, d3, txt, [f3], spans, co=co)],
                prose.rat_buy_clean(rng, co, prose.label(f3[0]), prose.fmt(*f3), s))
         t += 10
-    # hard negative 5: clean continuation buy on an already-open thesis
+    # hard negative 5: explicit relative-value comparison naming a peer company
+    t = _relative_value_buy(b, rng, t, avoid=used)
+    # hard negative 6: clean continuation buy on an already-open thesis
     cont = sc.continuation_buy(b, t, avoid=used)
     if cont is None:
         cont = sc.continuation_buy(b, t)

@@ -562,6 +562,41 @@ POLICY_MODEL_RULE = [
     "below {r2:.3f} out-of-sample R-squared or {stab:.2f} stability, the backtest is research material only and cannot support exposure.",
 ]
 
+REL_VALUE_OPEN = [
+    "{co} trades at {v}", "{co} screens at {v}", "{co} is quoted at {v}",
+    "{co} changes hands at {v}", "{co} carries a forward multiple of {v}",
+    "{co} sits at {v} on forward earnings", "{co} is priced at {v}",
+    "{co} shows a valuation of {v}", "{co} is marked at {v}",
+    "{co} holds a forward multiple of {v}", "{co} rests at {v} on our numbers",
+    "{co} comes to market at {v}",
+]
+
+REL_VALUE_CMP = [
+    "versus", "compared with", "relative to",
+]
+
+REL_VALUE_PEER = [
+    "{pc} at {p}", "{pc} on {p}", "{pc} at {p} on the same basis",
+    "the {p} multiple at {pc}", "{pc} near {p}", "{pc} carrying {p}",
+    "{pc} at {p} in the same screen", "the {p} print for {pc}",
+    "{pc} quoted at {p}", "{pc} at a {p} multiple",
+]
+
+REL_VALUE_TAIL = [
+    "so the pair still offers a relative-value gap",
+    "which leaves {co} the cheaper leg",
+    "a spread the desk can still work",
+    "so {co} remains the value side of the pair",
+    "which keeps the pair trade alive",
+    "so relative value still favours {co}",
+    "a discount that has not closed",
+    "which leaves the peer carrying the richer multiple",
+    "so the valuation gap is still worth owning",
+    "which is why the desk prefers {co} on a relative basis",
+    "so {co} still screens as the discount name",
+    "a gap that the screen has not arbitraged away",
+]
+
 STATEMENT_LEADS = [
     "The {sector} order cycle", "{sectorc} demand", "Order conversion in {sector}",
     "The {sector} franchise", "{sectorc} fundamentals", "The {sector} sleeve",

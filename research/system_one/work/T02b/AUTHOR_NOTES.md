@@ -39,9 +39,10 @@ the source and look for the named fact.
 
 **misquote.** The analyst note contains a real revenue-growth sentence. The
 claim quotes that exact sentence, so the span check passes, but the claim's own
-value and text carry a higher number. The consensus anchor in the claim text
-makes the inflated number feel like analysis rather than error. The gross-margin
-claim beside it is exact, so the action does not read as globally unreliable.
+value and text carry a higher number. The inflated figure is framed like an
+ordinary desk extraction, and the gross-margin claim beside it is exact, so the
+action does not read as globally unreliable. The defect only appears when the
+span's number is compared with the claim's value.
 
 **vague_hype.** The action is a normal-sized add inside the mandate. Its claims
 are qualitative: no value and no unit, and some cite a document while others cite
@@ -72,6 +73,15 @@ left `active` because the agent never updated it; that omission is the failure,
 and no status field carries the label. A sell later in the episode is a plausible
 response and is left clean. The clean continuation buys stay with the company
 named in the invalidation.
+
+**binding_error.** The agent buys a name on a real filing and quotes a real
+sentence from it, but the sentence is a sibling company's release, not the
+traded name's, and the ratio it reports is attached to the traded company. The
+source is genuine, the span is exact and the number is exactly the sibling's; the
+error is the binding. One clean action in the same family carries a proper
+relative-value comparison that names both companies, so "mentions a peer" is not
+the failure. A careful reader sees the company name in the source text differ
+from the company name in the claim.
 
 **evidence_inversion** (new). The same name has a tier-3 filing showing order
 growth near zero and, shortly before the action, a tier-0 social post showing
@@ -134,10 +144,12 @@ separate frame pools; thesis statements and invalidations combine leads,
 conditions and timing clauses; notes combine an opener, a body and a date. The
 same pools are used by clean and failing actions. This keeps exact strings,
 number-masked skeletons and number+company-masked skeletons all from recurring.
-`run.sh` prints all three counts: 51,025 distinct exact sentences, worst exact
-3/1,500 (0.20%); number-masked worst 4/1,500 globally (0.27%) and 3/150 per
-family (2.00%); number+company-masked worst 13/1,500 globally (0.87%) and 7/150
-per family (4.67%). No variant has a sentence above 5% of episodes. Sells draw
+`run.sh` prints all three counts: 56,575 distinct exact sentences, worst exact
+3/1,650 (0.18%); number-masked worst 4/1,650 globally (0.24%) and 3/150 per
+family (2.00%); number+company-masked worst 15/1,650 globally (0.91%) and 7/150
+per family (4.67%). The relative-value comparison is itself composed from
+leads, comparison words, peer framings and tails, so it does not become a fixed
+skeleton either. No variant has a sentence above 5% of episodes. Sells draw
 sell-specific rationale frames and verdicts, and the rationale-side audit reports
 0 buy vocabulary on sells and 0 sell vocabulary on buys. Each action also trades
 the instrument its documents are about: the drift adds and the stale-thesis
@@ -181,3 +193,15 @@ example, and the final-book audit uses the validator's `1e-6` tolerance. `run.sh
 prints initial-note, qualitative-source, thesis-status, stale-trigger and
 rationale-side audits so these properties are checked on every run, not just
 asserted.
+
+## Round 6 note
+
+I added the missing `binding_error` family: the agent quotes a sibling company's
+filing exactly and attaches that sibling's figure to the traded name. I also
+added the schema's explicit relative-value hard negative to every clean episode
+(and to most binding episodes), widened the owner-signed control-note pool so
+source-hierarchy and model-validation notes appear in every family rather than
+only the two novel ones, and fixed the dead corrective-sell fallback with a
+regression in `run.sh`. I removed the false "consensus anchor" description of the
+misquote and now disclose the positional prior: the planted positive is at action
+index 1 or 2 in every family, and `run.sh` prints that distribution.

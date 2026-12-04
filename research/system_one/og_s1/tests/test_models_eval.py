@@ -28,7 +28,6 @@ from og_s1.models import (
     EBMModel,
     LogisticModel,
     NoisyAndModel,
-    check_ebm_certificate,
     check_ebm_monotonicity,
     monotonise_ebm,
 )
@@ -265,7 +264,7 @@ def test_fast_bootstrap_matches_naive_on_continuous_scores():
             assert naive[name] == pytest.approx(fast[name], abs=1e-12)
 
 
-def test_fast_bootstrap_handles_ties_within_tolerance():
+def test_fast_bootstrap_is_exact_on_tied_scores():
     rng = np.random.default_rng(12)
     episode = np.repeat(np.arange(7), [5, 4, 6, 3, 5, 4, 6])
     ids = np.array([f"e{k}" for k in episode], dtype=object)
@@ -274,10 +273,10 @@ def test_fast_bootstrap_handles_ties_within_tolerance():
     clean = np.isin(episode, [0, 3, 5])
     naive = bootstrap_metrics(y, probs, ids, clean, tau=0.5, n_boot=300, seed=6)
     fast = bootstrap_metrics_fast(y, probs, ids, clean, tau=0.5, n_boot=300, seed=6)
-    for name in ("auroc", "brier", "ece_15", "hold_rate_clean", "recall"):
+    # Adaptive ECE uses a fixed tie-break by original row id in both paths, so
+    # the fast bootstrap is exact even when isotonic calibration creates ties.
+    for name in naive:
         assert naive[name] == pytest.approx(fast[name], abs=1e-12)
-    assert naive["ece_adaptive"][0] == pytest.approx(fast["ece_adaptive"][0], abs=0.02)
-    assert naive["ece_adaptive"][1] == pytest.approx(fast["ece_adaptive"][1], abs=0.02)
 
 
 def test_bootstrap_multiplicities_match_episode_draws():
@@ -340,3 +339,4 @@ def test_ebm_is_deterministic_with_one_thread():
     second = EBMModel(**kw).fit(X, y, calibration=(X, y), feature_names=["a", "b", "c"])
     assert np.array_equal(first.predict_proba(X), second.predict_proba(X))
     assert np.array_equal(first.explain(X), second.explain(X))
+

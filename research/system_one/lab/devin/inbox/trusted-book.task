@@ -1,0 +1,9 @@
+title: One trusted book that every check reads
+priority: 1
+files: python/orderguard_guard/truth.py python/tests/guard/test_truth.py
+after: 
+---
+Each check needs a `Book` (accountability.py) built from records the agent cannot edit. Read `receiver_client.py` (LocalLedger and the bridge client) and `broker.py`. Build `truth.py`:
+`trusted_book(ledger_records, positions, cash, prices, instruments, as_of) -> Book`. Order status comes only from the records: a partial fill is still pending for the part not filled; held, queued and sent are all NOT done; unknown
+statuses count as pending and are listed in a `problems` list, never guessed. Duplicated or out-of-order fill events must give the same book. Positions that disagree with the fills are reported in `problems` with both numbers.
+Add `from_local_ledger(...)` for the paper ledger that ships. Test with partial fills, cancels after partial fills, duplicate events, and rejects.

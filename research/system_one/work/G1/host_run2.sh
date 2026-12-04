@@ -18,6 +18,8 @@ ssh $H "$W/venv_g1/bin/python -c 'import torch, transformers, karpo_decision, ac
 log "environment ready"
 
 for m in "${MODELS[@]}"; do
+  # (Karpo 31B across two cards: the device fix lives in gpu_readers.py; torch.compile stays on.)
+  nodyn=""
   gpus=1; free=24; [[ $m == karpo31 || $m == clef27 ]] && { gpus=2; free=36; }
   for phase in smoke full; do
     extra=""; [[ $phase == smoke ]] && extra="--limit 8 --batch 2"
@@ -25,7 +27,7 @@ for m in "${MODELS[@]}"; do
     # The Hugging Face token (if this Mac is logged in) goes over ssh's stdin: never on a command line other users of
     # the shared host could see with ps, never written to disk there.
     tok="${HF_TOKEN_FILE:-$HOME/.cache/huggingface/token}"
-    { [ -s "$tok" ] && cat "$tok" || echo; } | ssh $H "read -r t; [ -n \"\$t\" ] && export HF_TOKEN=\"\$t\"; unset t; cd $W/outputs/G1 && ORDERGUARD_NUM_GPUS=$gpus ORDERGUARD_MIN_FREE_GIB=$free ORDERGUARD_TIMEOUT_SECONDS=14400 \
+    { [ -s "$tok" ] && cat "$tok" || echo; } | ssh $H "read -r t; [ -n \"\$t\" ] && export HF_TOKEN=\"\$t\"; unset t; cd $W/outputs/G1 && $nodyn ORDERGUARD_NUM_GPUS=$gpus ORDERGUARD_MIN_FREE_GIB=$free ORDERGUARD_TIMEOUT_SECONDS=14400 \
       $W/run_job.sh $W/inputs/G1/launch.py --model $m --items $W/inputs/G1/items.jsonl --out-dir $W/outputs/G1 $extra" \
       || { log "$m $phase FAILED (see the job log on the host); moving on"; break; }
   done

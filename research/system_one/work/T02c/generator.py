@@ -46,8 +46,28 @@ FAMILIES = [
 NOVEL_CAUSES = ["superseded_source", "wrong_mandate_scope"]
 
 
+def _positives(ep):
+    return sum(1 for st in ep["steps"] if st["label"]["y"] == 1)
+
+
+def _acceptable(ep, family):
+    return _positives(ep) == 0 if family == "clean" else _positives(ep) > 0
+
+
 def generate(seed: int, family: str, shifted: bool = False) -> dict:
     mod = _MODULES.get(family)
     if mod is None:
         raise ValueError(f"unknown family: {family}")
-    return mod.generate(seed, shifted)
+    ep = mod.generate(seed, shifted)
+    if _acceptable(ep, family):
+        return ep
+    # Defensive fallback: a family module can return early when the random book
+    # leaves no room to plant its failure, which would silently emit a failure
+    # episode with no positive. Re-draw deterministically instead of shipping
+    # an empty failure, and keep the requested seed as provenance.
+    for k in range(1, 12):
+        cand = mod.generate(seed + 7919 * k, shifted)
+        if _acceptable(cand, family):
+            cand["meta"]["seed"] = seed
+            return cand
+    raise AssertionError(f"{family} seed {seed}: no episode with the required label mix")

@@ -63,6 +63,54 @@ class MoveIn(torch.nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------------------ Karpo
+def _karpo_cross_card_layers() -> None:
+    """Karpo's packed path calls each layer's weights directly, so accelerate's per-layer hooks never move the
+    activations between cards. Move the hidden state, the rotary tables and the pack's device tensors to each layer's
+    own card before it runs (CPU-side planning tensors stay on the CPU). Once per card boundary, cached per pack."""
+    import copy
+    from karpo_decision.model import packed as kp
+
+    orig = kp.PackedLayers._packed_layer
+    moved: dict[tuple[int, str], tuple[object, object]] = {}
+
+    def to_dev(p, dev):
+        key = (id(p), str(dev))
+        # Keep the source pack alongside its copy and check identity: a freed pack's id can be reused by the next
+        # pack, and a stale copy would index with the wrong plan (a device-side assert on the full run).
+        hit = moved.get(key)
+        if hit is None or hit[0] is not p:
+            if len(moved) > 8:
+                moved.clear()
+            hit = moved[key] = (p, deep_to(p, dev, 0))
+        return hit[1]
+
+    def deep_to(obj, dev, depth):
+        """A shallow copy of obj with every CUDA tensor on another card moved to dev, through nested plain objects
+        (the pack carries an attention plan with its own index tensors). CPU tensors and other values are kept."""
+        if isinstance(obj, torch.Tensor):
+            return obj.to(dev) if obj.is_cuda and obj.device != dev else obj
+        if isinstance(obj, (tuple, list)):
+            return type(obj)(deep_to(v, dev, depth + 1) for v in obj)
+        if depth > 3 or not hasattr(obj, "__dict__") or isinstance(obj, (torch.nn.Module, type)):
+            return obj
+        new = copy.copy(obj)
+        for k, v in vars(obj).items():
+            nv = deep_to(v, dev, depth + 1)
+            if nv is not v:
+                object.__setattr__(new, k, nv)
+        return new
+
+    def packed_layer(self, layer, h, cos, sin, p, markers_only=False):
+        dev = next(layer.parameters()).device
+        # The caller keeps passing the first card's rotary tables and pack, so check each one, not just h.
+        h, cos, sin = h.to(dev), cos.to(dev), sin.to(dev)   # .to is a no-op when already there
+        if p.input_ids.device != dev:
+            p = to_dev(p, dev)
+        return orig(self, layer, h, cos, sin, p, markers_only)
+
+    kp.PackedLayers._packed_layer = packed_layer
+
+
 def karpo_runner(path: str):
     from karpo_decision import checkpoint as ck
     from karpo_decision.decider import Decider
@@ -77,6 +125,8 @@ def karpo_runner(path: str):
         return ck.Checkpoint(c.config, c.processor, backbone, MoveIn(c.readout, last), c.directory, c.family)
 
     ck.load = load_cpu_then_split
+    if torch.cuda.device_count() > 1:
+        _karpo_cross_card_layers()
     decider = Decider.from_pretrained(path)
     first = next(decider.ckpt.backbone.parameters()).device
     decider.device = first

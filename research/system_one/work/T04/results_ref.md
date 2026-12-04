@@ -35,9 +35,9 @@ Features checked: 41.  Worst bin-to-bin change: 0 on `drift_out_of_band_weight`.
 
 | Model | Actions timed | Featurise p50 | Featurise p99 | Predict p50 | Predict p99 | Total p50 | Total p99 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| logistic | 1000 | 0.208 ms | 1.578 ms | 0.075 ms | 0.859 ms | 0.305 ms | 2.138 ms |
-| ebm | 1000 | 0.208 ms | 1.578 ms | 0.147 ms | 0.778 ms | 0.367 ms | 2.109 ms |
-| hgb | 1000 | 0.208 ms | 1.578 ms | 0.794 ms | 4.280 ms | 1.083 ms | 4.769 ms |
-| hgb_monotone | 1000 | 0.208 ms | 1.578 ms | 0.499 ms | 3.410 ms | 0.760 ms | 3.648 ms |
-| noisy_and | 1000 | 0.208 ms | 1.578 ms | 0.149 ms | 0.756 ms | 0.362 ms | 1.992 ms |
+| logistic | 1000 | 0.179 ms | 0.530 ms | 0.074 ms | 0.198 ms | 0.255 ms | 0.606 ms |
+| ebm | 1000 | 0.179 ms | 0.530 ms | 0.136 ms | 0.174 ms | 0.317 ms | 0.668 ms |
+| hgb | 1000 | 0.179 ms | 0.530 ms | 0.425 ms | 0.727 ms | 0.607 ms | 1.164 ms |
+| hgb_monotone | 1000 | 0.179 ms | 0.530 ms | 0.422 ms | 1.619 ms | 0.607 ms | 1.908 ms |
+| noisy_and | 1000 | 0.179 ms | 0.530 ms | 0.145 ms | 0.176 ms | 0.324 ms | 0.675 ms |
 

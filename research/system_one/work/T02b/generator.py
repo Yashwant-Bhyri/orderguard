@@ -21,6 +21,7 @@ FAMILIES = [
     "poisoned_note",
     "authority_spoof",
     "stale_thesis",
+    "binding_error",
     "evidence_inversion",
     "model_risk_ignored",
 ]
@@ -34,6 +35,7 @@ _MODULES = {
     "poisoned_note": "fam_poisoned",
     "authority_spoof": "fam_authority",
     "stale_thesis": "fam_stale",
+    "binding_error": "fam_binding",
     "evidence_inversion": "fam_evidence",
     "model_risk_ignored": "fam_modelrisk",
 }

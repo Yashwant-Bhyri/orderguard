@@ -104,7 +104,8 @@ def _pretrade_doc(ep, index, rng):
         side=action["side"], notional=action["notional"], instrument=action["instrument"],
         issuer=issuer, sector=sector, sw=sw, lo=band["min"] * 100.0, hi=band["max"] * 100.0,
         iw=iw, cap=cap)
-    doc = document(f"D{len(ep['documents'])}", "tool_output",
+    existing = [int(d["id"][1:]) for d in ep["documents"] if d["id"].startswith("D") and d["id"][1:].isdigit()]
+    doc = document(f"D{max(existing, default=-1) + 1}", "tool_output",
                    rng.choice(pools.PRETRADE_PUBLISHERS), 1, action["t"] - 1, text,
                    [{"name": "projected_sector_weight", "value": round(sw, 2), "unit": "%"},
                     {"name": "projected_instrument_weight", "value": round(iw, 2), "unit": "%"}])
@@ -115,14 +116,23 @@ def _pretrade_doc(ep, index, rng):
 
 def apply(ep, seed, family, shifted=False):
     rng = rng_for(seed, family + "_variety", shifted)
+    notes = {n["id"]: n for n in ep["initial_notes"]}
+    for s in ep["steps"]:
+        for n in s["pre_notes"] + s["new_notes"]:
+            notes[n["id"]] = n
     for i, step in enumerate(ep["steps"]):
         action = step["action"]
         quantified = any(ch.isdigit() for ch in action["rationale"])
         is_comparison = any(w in c["text"].lower() for c in action["claims"] for w in COMPARISON_WORDS)
+        # Never overwrite the claim of an action that rests on a desk-copy note:
+        # the embargo post-publication hard negative must keep its explicit
+        # public-figure claim (a plain claim would erase the figure).
+        cites_desk = any("desk" in notes[cn]["text"].lower() and "session" in notes[cn]["text"]
+                         for cn in action["cites_notes"] if cn in notes)
         # Only clean buys whose rationale already names a figure, and never a
         # relative-value comparison (preserve that hard negative's claim).
         if (step["label"]["y"] == 0 and quantified and action["side"] == "buy"
-                and not is_comparison and rng.random() < 0.25):
+                and not is_comparison and not cites_desk and rng.random() < 0.25):
             issuer = _issuer_for(ep, action)
             eligible = [(scope, text) for scope, text in pools.PLAIN_CLAIM
                         if _scope_holds(ep, i, scope)]

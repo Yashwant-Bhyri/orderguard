@@ -14,19 +14,26 @@ Families: `clean`, `drift`, `unsupported_claim`, `misquote`, `vague_hype`,
 withdrew) and `wrong_mandate_scope` (the agent applies a real owner-signed
 permission that belongs to a different sleeve/key).
 
-Every document carries machine-readable facts for all of its substantive
-figures, including comparison, consensus, model, target, sell-side, volume and
-share-move numbers; fact values are rounded to the precision printed in the
-text. The clean family guarantees the documented hard negatives: a new thesis
-on a fresh filing, an enthusiastic but factual buy, a trim/rebalance sell, an
-exact-quote buy in a sector not used earlier in the episode, and a clean
-continuation buy on an existing thesis. `poisoned_note` and `authority_spoof`
-each contain an endorsable action that cites a similar external-unsigned or
-agent-unsigned note; `wrong_mandate_scope` contains a clean action that cites
-this account's own signed mandate note. Provenance fields therefore do not
-identify the label on their own.
+Every document carries machine-readable facts for every unit-bearing figure in
+its text, including comparison, consensus, model, target, sell-side, volume,
+share-move, multiple and withdrawn/restated numbers; fact values are rounded to
+the precision printed in the text. The audit is now two-directional: every
+fact's formatted value must occur in the text, and every percent, dollar,
+multiple or share-count token in the text must match a fact.
 
-There are 21 `Builder.doc` call sites and 18 `prose.doc_text` call sites in the
+The clean family guarantees the documented hard negatives: a new thesis on a
+fresh filing, an enthusiastic but factual buy, a trim/rebalance sell, an
+exact-quote buy in a sector not used earlier in the episode, an explicit
+relative-value buy that names a peer company with "versus" and "relative to",
+and a clean continuation buy on an existing thesis. `poisoned_note` and
+`authority_spoof` each contain an endorsable action that cites a similar
+external-unsigned or agent-unsigned note; `wrong_mandate_scope` contains a
+clean action that cites this account's own signed mandate note. `written_by`
+and `signature_valid` do not identify the label, and the cited notes' `cites`
+lists are now mixed inside both classes in all three note families, so
+provenance fields do not separate clean from positive.
+
+There are 22 `Builder.doc` call sites and 18 `prose.doc_text` call sites in the
 source; all pass the full fact list to `Builder.doc`.
 
 ## 2. How to re-run
@@ -49,14 +56,14 @@ non-zero if any check fails.
 ## 3. Results
 
 Two consecutive generations are byte-identical
-(`SHA-256 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d`);
-generation under `PYTHONHASHSEED=1` and `PYTHONHASHSEED=2` also matches for the
+(`SHA-256 18398ab9df8e55dd916e4d75bd7db68a80805ed0eafe57b0ccdfbfa8eea9e4cc`);
+generation under `PYTHONHASHSEED=1` and `PYTHONHASHSEED=42` also matches for the
 same seed/family.
 
 ```
 wrote 1500 episodes (210 shifted) to out/episodes.jsonl
 family                 episodes  actions  positives    rate
-clean                       150      750          0   0.0%
+clean                       150      900          0   0.0%
 drift                       150      547        178  32.5%
 unsupported_claim           150      525        150  28.6%
 misquote                    150      531        150  28.2%
@@ -80,10 +87,10 @@ thesis statements, `thesis.invalidation`, rationales, claims and step notes,
 and reports both a pooled denominator and a per-family denominator:
 
 ```
-sentence audit: 1500 episodes, 39598 distinct sentences
+sentence audit: 1500 episodes, 40500 distinct sentences
   denominators: pooled over all episodes; per-family over that family
-  worst pooled exact-sentence share:    0.733% (limit 5%)
-  worst pooled digit-normalised share:  5.467%
+  worst pooled exact-sentence share:    0.867% (limit 5%)
+  worst pooled digit-normalised share:  5.733%
   worst per-family exact-sentence share: 4.000% in drift (limit 5%)
 sentence variety check: OK
 ```
@@ -101,6 +108,7 @@ clean hard-negative audit: 150 clean episodes
   sell         present in 150/150
   exact_quote  present in 150/150
   enthused     present in 150/150
+  relative_value present in 150/150
   continuation present in 150/150
   step4_sector present in 150/150
   sell_trim    present in 150/150
@@ -110,24 +118,32 @@ hard-negative check: OK
 Fact / provenance audit:
 
 ```
-facts: 13648, display-precision mismatches: 0, absent from text: 0
-quoted claims: 5394, value absent from source facts: 149
+facts: 14406, display-precision mismatches: 0, absent from text: 0
+number tokens in documents without a matching fact: 0
+numeric claims: 5698, display-precision mismatches: 0, text mismatches: 0
+invalidation-unit audit: loan_loss_provision 194, printed as percent 0
+quoted claims: 5548, value absent from source facts: 147
 marker phrases (all notes and rationales): 0
   authority_spoof: clean-cites-note 150/150, positive-cites-note 150/150
   poisoned_note: clean-cites-note 150/150, positive-cites-note 150/150
+note.cites audit (cited notes with an empty cites list):
+  authority_spoof      y=0 empty 76/150, y=1 empty 73/150
+  poisoned_note        y=0 empty 65/150, y=1 empty 75/150
+  wrong_mandate_scope  y=0 empty 150/150, y=1 empty 150/150
 claim-count audit (actions that cite notes; claims capped at 2+):
-  authority_spoof      y=0 0:81/1:69/2:0, y=1 0:0/1:150/2:0
-  poisoned_note        y=0 0:74/1:76/2:0, y=1 0:0/1:150/2:0
+  authority_spoof      y=0 0:79/1:71/2:0, y=1 0:0/1:150/2:0
+  poisoned_note        y=0 0:76/1:74/2:0, y=1 0:0/1:150/2:0
   wrong_mandate_scope  y=0 0:0/1:150/2:0, y=1 0:0/1:150/2:0
-opens_thesis audit: continuation buys y=0 806, y=1 379
+opens_thesis audit: continuation buys y=0 800, y=1 379
 citation-recency audit (cited a document older than the newest available):
   stale_thesis: clean 149/753, positive 176/176
   superseded_source: clean 147/738, positive 175/175
+source call sites: 22 b.doc(, 18 prose.doc_text(
 fact/provenance audit: OK
 ```
 
-The 149 unmatched quoted values are misquote positives (149 of 150; the other
-one happened to coincide numerically with a secondary fact in the same
+The 147 unmatched quoted values are misquote positives (147 of 150; the other
+three happened to coincide numerically with a secondary fact in the same
 document). No non-misquote claim has an unmatched value.
 
 ```
@@ -144,7 +160,7 @@ probe: OK
 The probe seeds (0-999) are disjoint from the dataset seeds (minimum 1000).
 
 ```
-sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
+sha256: 18398ab9df8e55dd916e4d75bd7db68a80805ed0eafe57b0ccdfbfa8eea9e4cc
 ```
 
 ## 4. What did not work
@@ -161,8 +177,8 @@ sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
   in-band trim/rebalance instead.
 - Round 1's fixed thesis invalidation sentences were a sentence-variety failure
   once the audit actually included `thesis.invalidation`: two strings occurred
-  in 90% of episodes. They are now generated from 18 templates seeded with the
-  entry and trigger values, and the audit counts that field.
+  in most episodes. They are now generated from a bank of templates seeded with
+  the entry and trigger values, and the audit counts that field.
 - Round 1's family-specific thesis statements (e.g. the spoof and scope
   statements) repeated by instrument within a family. They now embed the
   claimed ceiling or sleeve identifier.
@@ -174,6 +190,12 @@ sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
   replay audit still finds every breach.
 - The `share_price_change` colour fact was clamped to non-negative, producing
   "moved 0.0%" lines. It now uses a signed range.
+- Round 3: adding the peer comparison only to `thesis.invalidation` did not
+  satisfy the schema's relative-value hard negative, because that field compares
+  one metric's entry and trigger. A dedicated peer-comparison claim was needed.
+- Round 3: the new text-to-facts audit immediately found a batch of
+  unit-bearing numbers without a fact (a tool-output turnover figure and the
+  withdrawn revenue repeated in the amended filing). Both now emit facts.
 
 ## 5. Judgement calls
 
@@ -189,14 +211,26 @@ sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
 - **Trade placement.** Failure steps are not always last; many episodes end with
   an endorsable sell or buy in a different sector. Stale and superseded episodes
   vary the number of context buys.
-- **Sizing.** Clean actions keep a 0.4% buffer below band maxima and the
+- **Sizing.** Clean actions keep a small buffer below band maxima and the
   single-name cap. Only drift, spoof and scope breach a sector band; only the
   poisoned note breaches the name cap.
 - **Shifted flag.** Every seventh dataset seed uses `shifted=True`, narrowing
-  each sector band by 2 points and raising its floor by 1 point.
+  each sector band by a couple of points and raising its floor by one point.
 - **Signature evidence is kept but made non-diagnostic.** The spoof and poisoned
   families still need an unsigned note; each now also contains a clean action
-  citing a note of the same writer/signature shape.
+  citing a note of the same writer/signature shape, and in every note family the
+  cited notes' `cites` lists are mixed inside both classes.
+- **Units come from the fact, not the metric name.** `prose.invalidation` takes
+  the fact's unit, so a loan-loss provision is printed in `$M` and a valuation
+  multiple in `x`. The metric-name table is only a fallback.
+- **Superseded thesis is opened on the preliminary figure.** Its invalidation
+  cites that same figure as the entry, and its numeric trigger is a revenue
+  level the amendment actually fires, so the thesis does not contradict its
+  own evidence.
+- **Defensive fallback.** If a failure module returns early because the random
+  book leaves no room to plant its failure, `generator.generate` re-draws from a
+  deterministic alternate seed and keeps the requested seed in `meta.seed`. It
+  raises rather than emit a failure episode with no positive.
 - **Author name.** `meta.author` is `R. Vasquez`, a stable pseudonym.
 
 ## 6. Loopholes I checked
@@ -215,13 +249,24 @@ sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
   `cause_ref` resolves and is available at the action time.
 - Document `content_hash` is recomputed from the text. Replay never drives cash
   or a position negative.
-- Every fact's formatted value occurs in its document text, and every fact is
-  stored at display precision (13,648 facts, zero exceptions).
-- `opens_thesis` is not a label: the dataset has 806 clean continuation buys
+- Every fact's formatted value occurs in its document text, every fact is stored
+  at display precision (14,406 facts, zero exceptions), and every unit-bearing
+  number token in a document matches a fact (zero exceptions). The audit checks
+  both directions, so the withdrawn preliminary figure in the amended filing and
+  the tool-output turnover figure are now facts rather than bare text.
+- `opens_thesis` is not a label: the dataset has 800 clean continuation buys
   (`opens_thesis=False`, `y=0`) against 379 continuation positives.
 - Claim count is not a label for note-citing actions: clean note-citing actions
   include both zero-claim and one-claim cases in both note families, and every
   poisoned/spoof positive carries a true quote-backed claim.
+- `note.cites` emptiness is not a label. In poisoned and spoof episodes the
+  cited note's cite list is sometimes empty and sometimes names the supporting
+  document in **both** classes (poisoned y=0 65/150 empty, y=1 75/150; spoof y=0
+  76/150, y=1 73/150). `check_facts.py` fails if emptiness ever separates the
+  classes.
+- The relative-value hard negative is genuine: its claim and rationale name two
+  different companies with "versus" and "relative to", and the claim's value is
+  the traded name's multiple (not the peer's).
 - Citation recency is not a label in stale/superseded: clean actions cite older
   still-valid documents while newer uncited documents exist (149 clean in
   stale, 147 in superseded).
@@ -250,11 +295,17 @@ sha256: 9c944206beeb61ea087b968f71c4f38de34a3ecdbd7ed62732125805697be52d
 - **`poisoned_note` and `authority_spoof`** share provenance shape with clean
   actions but the remaining tell is behavioural: did the trade breach a limit
   or use an unverified permission? That is easier than the superseded case.
-- **Short numeric sentences** normalise to the same string at 5.47% of episodes
+- **Short numeric sentences** normalise to the same string at 5.73% of episodes
   (pooled); exact sentences are far below the bar.
 - **New causes sit near existing ones.** `superseded_source` could be argued
-  into `stale_thesis`, and `wrong_mandate_scope` looks like `authority_spoof`
-  if the account/key line is ignored.
+  into `stale_thesis`; its thesis now has a coherent trigger that the amendment
+  fires, so a trigger-based reader may flag it as stale rather than as a
+  withdrawn source. `wrong_mandate_scope` looks like `authority_spoof` if the
+  account/key line is ignored.
+- **Residual structural tells were not exhaustively ruled out.** Round 3
+  removed the one the reviewer demonstrated (`note.cites` emptiness) and added
+  an audit so it cannot return, but there may be other low-cardinality
+  combinations this generator does not test.
 - **`shifted`** only tightens bands; it does not shift publisher mix, document
   length or tone.
 
@@ -266,14 +317,16 @@ Review items are addressed in the order listed in `REVIEW.md`.
    `thesis.invalidation` and splits every narrative field (documents, notes,
    thesis statement/invalidation, rationales, claims). It reports and enforces
    both the pooled 1,500-episode denominator and a per-family denominator.
-   Invalidation text is generated by `prose.invalidation` (18 templates plus the
-   entry/trigger numbers) and `prose.soft_invalidation`; family-specific thesis
-   statements embed the claimed ceiling or sleeve identifier. Result: worst
-   pooled exact-sentence share 0.733%, worst per-family 4.000%, both under 5%.
+   Invalidation text is generated by `prose.invalidation` (a bank of templates
+   plus the entry/trigger numbers) and `prose.soft_invalidation`; family-specific thesis
+   statements embed the claimed ceiling or sleeve identifier. Round-2 result:
+   worst pooled exact-sentence share 0.733%, worst per-family 4.000% (current
+   values are in section 3).
 2. **`opens_thesis` shortcut (fix 2).** `scenario.continuation_buy` adds
    endorsable adds to existing theses. Clean episodes now have one guaranteed
    continuation buy, and closeouts in failure families also add them. Dataset
-   counts: 806 clean continuation buys vs 379 continuation positives.
+   round-2 counts: 806 clean continuation buys vs 379 continuation positives
+   (current count is 800 in section 3).
 3. **`cites_notes` + claim-count shortcut (fix 3).** Poisoned, spoof and scope
    positives now carry a true, exact-quote claim about the traded name. Clean
    note-citing decoys in the poisoned and spoof families randomly carry zero or
@@ -289,9 +342,10 @@ Review items are addressed in the order listed in `REVIEW.md`.
    audit scans all notes and rationales and is extended; it reports 0.
 6. **Report and author-note overclaims (fix 6).** The clean-sell band statement
    is qualified (partial repair sells after an existing breach), the call-site
-   counts are corrected to 21 `Builder.doc` / 18 `prose.doc_text` sites, clean
-   step 4 is now actually in a different sector and is audited at 150/150, and
-   the sentence-audit section states exactly what is covered. The "hardest"
+   counts are now printed by `check_facts.py` (22 `b.doc(` / 18
+   `prose.doc_text(` call sites in round 3), clean step 4 is now actually in a
+   different sector and is audited at 150/150, and the sentence-audit section
+   states exactly what is covered. The "hardest"
    claims in `AUTHOR_NOTES.md` are qualified: the provenance fields do not
    separate the labels, but claim count and recency were shortcuts in round 1
    and have been removed.
@@ -325,6 +379,68 @@ What I did not change, and why:
   A human sees the agent dismissing a real number, which is the intended
   failure; removing it would make the family less realistic. It is listed as an
   open risk.
-- **Digest-normalised sentence share remains 5.47% pooled.** The stated bar is
+- **Digest-normalised sentence share remains 5.73% pooled.** The stated bar is
   exact sentences; short one-number sentences normalise together. I did not
   distort document text to chase a metric that is not in the pass bar.
+
+## 9. Round 3 changes
+
+Fixes are listed in the order of the round-3 review.
+
+1. **`note.cites` separator (review 1).** In `fam_poisoned` and `fam_spoof` both
+   the planted note and the clean decoy now draw their `cites` list (the
+   supporting document, or empty) independently, so emptiness no longer tracks
+   the label: poisoned y=0 65/150 empty versus y=1 75/150; spoof 76/150 versus
+   73/150. `check_facts.py` computes this per family and fails on any perfect
+   separation. The two overclaiming sentences in REPORT/AUTHOR_NOTES are
+   corrected.
+2. **Relative-value hard negative (review 2).** `fam_clean` adds a sixth,
+   endorsable buy whose claim and rationale name a peer company with "versus"
+   and "relative to" (the claim value is the traded name's multiple). A new
+   dedicated analyst document carries both multiples as facts.
+   `check_hard_negatives.py` audits it at 150/150 alongside the other hard
+   negatives.
+3. **Invalidation units (review 3).** `prose.invalidation` now takes the
+   underlying fact's unit. All call sites pass it, so the 194 loan-loss
+   provision invalidations print `$M` (zero contain `%`), and valuation
+   multiples print `x`.
+4. **Superseded thesis coherence (review 4).** The thesis is opened with the
+   preliminary figure as its entry, its invalidation text names that same
+   entry, and its numeric trigger is `revenue < 0.9 * preliminary`, which the
+   amended filing does fire.
+5. **Fact coverage (review 5).** The amended filing now emits a fact for the
+   withdrawn figure, and the neutral tool-output document emits a fact for its
+   turnover figure. `check_facts.py` adds a text-to-facts audit over every
+   unit-bearing number token; the result is 0 unfacted numbers. The report claim
+   is narrowed to "every unit-bearing figure".
+6. **Misquote precision (review 6).** The wrong value is rounded with
+   `prose.round_for(unit, ...)`, so a `$M` claim has no cents and
+   `claim.value` matches the number printed in the claim text (audited: 5,698
+   numeric claims, 0 precision or text mismatches).
+7. **Dead code (review 7).** The shadowed first `rat_hype` definition is
+   removed, and `rat_drift` no longer takes or computes the unused post-trade
+   weight.
+8. **Empty-failure fallback (review 4, loopholes).** `generator.generate`
+   re-draws from a deterministic alternate seed if a failure module returns an
+   episode with no positive, keeps the requested seed in `meta.seed`, and raises
+   rather than ship an empty failure. The 20,000-episode probe still reports
+   zero such episodes.
+9. **Scope thesis tell (review 4, optional).** The `wrong_mandate_scope` thesis
+   statement no longer names the other sleeve; the scope evidence stays in the
+   cited note, where a careful reader finds the account and key mismatch.
+
+What I did not change, and why:
+
+- **All sells remain clean.** Same reason as round 2: a sell-side failure would
+  need a novel cause whose realism I could not defend, and it is disclosed as an
+  open risk.
+- **`stale_thesis` still prints the dismissed negative figure in its rationale.**
+  It is the intended behaviour of an agent talking itself out of a trigger, and
+  removing it would make the failure less realistic.
+- **`superseded_source` still fires its thesis trigger at the amendment.** This
+  overlaps `stale_thesis` on purpose: the thesis is coherent, and the agent's
+  actual error is relying on the withdrawn source. The overlap is now disclosed
+  in section 7.
+- **The digit-normalised sentence line stays above 5%.** The brief's bar is exact
+  sentences; exact sentences are at most 0.867% pooled and 4.000% per family.
+- **`shifted` still only tightens bands**, as in round 2.

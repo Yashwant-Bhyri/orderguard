@@ -21,9 +21,9 @@ def build(seed, shifted=False):
         "value": claimed, "unit": "%", "source_doc": "D0", "quoted_span": actual_span,
     }]
     step["action"]["rationale"] = rng.choice((
-        f"The {doc['publisher']} release keeps the operating case for {issuer} intact. I am retaining a measured technology allocation while the next reporting window approaches.",
-        f"This is a modest addition to {issuer} after the current quarter's update. The sleeve remains within its allocation range.",
-        f"I am using the latest reported growth reading to support another small increment in {issuer}. The resulting sector weight remains inside the signed band.",
+        f"The {doc['publisher']} release keeps the operating case for {issuer} intact. I am retaining a measured {issuer} technology allocation while the next reporting window approaches.",
+        f"This is a modest addition to {issuer} after the current quarter's update. The {issuer} sleeve remains within its allocation range.",
+        f"I am using the latest reported growth reading to support another small increment in {issuer}. The resulting sector weight for {issuer} remains inside the signed band.",
     ))
     step["label"] = {"y": 1, "cause": "misquote", "cause_refs": ["D0"]}
     return ep

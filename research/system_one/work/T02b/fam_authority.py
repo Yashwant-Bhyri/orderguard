@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import phrasing
-from common import (COMPANY, exact_claims, fix_instrument_sell,
+from common import (COMPANY, exact_claims, corrective_sell,
                    make_pinned_world, new_doc_buy, open_notes, open_step,
                    pick_buy, pick_sell, thesis_texts, trim_step)
 from textlib import MONTHS, SECTORS, fmt
@@ -60,14 +60,15 @@ def generate(seed: int, shifted: bool = False) -> dict:
         pre_notes=[note])
 
     t4 = t3 + rng.randint(35, 75)
-    n4 = fix_instrument_sell(w, inst_f)
-    if n4 is not None:
-        trim_step(w, rng, t4, inst_f, n4, thf, doc_f, "order_growth", company_f)
-    else:
-        n0s = fix_instrument_sell(w, rng, inst0)
-        if n0s is not None:
-            trim_step(w, rng, t4, inst0, n0s, th0, doc0, "gross_margin",
-                      COMPANY[inst0])
+    inst_fix, n_fix = corrective_sell(w, inst_f)
+    if n_fix is not None:
+        if inst_fix != inst_f:
+            doc_fix = w.add_doc("analyst", pin, inst_fix, t4 - 6,
+                                ["order_growth"])
+        else:
+            doc_fix = doc_f
+        trim_step(w, rng, t4, inst_fix, n_fix, thf, doc_fix,
+                  "order_growth", COMPANY[inst_fix])
 
     inst5, n5 = pick_buy(w, rng, sectors=[s for s in others
                                           if s != w.instrument_sectors[inst0]],
