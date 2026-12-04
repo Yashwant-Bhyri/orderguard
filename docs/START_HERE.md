@@ -15,6 +15,15 @@ For a person or agent inspecting the project. Written 4 December 2026.
 
 **Run the core tests** (608 pass): `PYTHONPATH=python python3.12 -m pytest -q python/tests/guard python/tests/mcp python/tests/autonomy python/tests/memory python/tests/test_autonomy_pathways.py`
 
+
+## Try it
+```bash
+uv run --python 3.12 og-trade
+```
+Sets your limits, then runs a practice account (pretend money, live prices) that any MCP agent can connect to. Code: `python/orderguard_trade/`. Tested with GPT-6.2
+trading Bitcoin on 4 Dec 2026. Not tested yet: US stocks while the market is open, and an outside broker. An agent that can run commands on the same computer could get around
+the limits by editing files; keeping it out needs a separate user or machine.
+
 ## Honest state
 - **Not working yet:** there is no engine or broker gateway, so nothing trades end to end. The memory and the chain of proof are not connected to orders.
 - **The harness has not lowered failures:** 7.5 per run with it, 5.5 without, in our live test. Owners did hear bad news sooner.
