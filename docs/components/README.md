@@ -2,6 +2,8 @@
 
 One folder per part of OrderGuard. `docs/ORDERGUARD.md` says what the product is; these folders say how each part works, in depth.
 
+**[MAP.md](MAP.md) is the whole scope:** every function, what it depends on, and its best solution.
+
 | File | What it holds |
 |---|---|
 | `IDEAS.md` | The founder's suggestions for this part, dated. New ones go here first |

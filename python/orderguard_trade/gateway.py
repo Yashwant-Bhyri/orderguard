@@ -14,6 +14,7 @@ from orderguard_autonomy.state import EscrowNode, Lifecycle, LogStore, Reservati
 
 from .limits import AGENT, words
 from .practice import PracticeBroker
+from .look import Look, halted, iso
 from .prices import OLD, Quote, live
 
 
@@ -40,8 +41,9 @@ class FileLog(LogStore):
 
 class Gateway:
     def __init__(self, home: Path, contract: AutonomyContract, price: Callable[[str], Quote] = live, clock: Callable[[], float] = time.time,
-                 tell: Callable[[str], None] = lambda s: None):
+                 tell: Callable[[str], None] = lambda s: None, look: Look | None = None, halt: Callable[[str], str | None] = halted):
         self.contract, self.price_of, self.clock, self.tell = contract, price, clock, tell
+        self.look, self.halt, self.looked = look, halt, {}
         money = float(contract.portfolio["capital_usd"])
         self.broker = PracticeBroker(home / "practice.db", money)
         self.ledger = ReservationLedger(FileLog(home / "log.jsonl"))
@@ -66,6 +68,7 @@ class Gateway:
             marks = self.ledger.state.marks
             pos = {s: {"quantity": q, "value": round(q * marks[s], 2) if s in marks else None} for s, q in self.broker.positions().items()}
             return {"practice_money": True, "cash": round(self.broker.cash(), 2), "holdings": pos, "rules_the_owner_signed": words(self.contract),
+                    "the_owner_said": self.look.owner_said() if self.look else [],
                     "paused_by_owner": self.paused, "waiting_orders": [self._show(o) for o in self.broker.orders() if o["status"] == "accepted"],
                     "waiting_for_owner": [{"id": k, "order": r["text"]} for k, r in self.held.items() if r["answer"] is None]}
 
@@ -78,39 +81,76 @@ class Gateway:
         age = self.clock() - q.at
         return {"symbol": symbol, "bid": q.bid, "ask": q.ask, "seconds_old": round(max(0, age)), "trading_now": age <= OLD}
 
+    def _ready(self, symbol: str, side: str, quantity: float, why: str, request_id: str, limit_price: float | None) -> dict | tuple:
+        """The answer already known for this request, or the order to check."""
+        for k, r in self.held.items():
+            if r["key"] == request_id:
+                return self._held(k)
+        old = next((o for o in self.broker.orders() if o["idempotency_key"] == request_id), None)
+        if old:                                                    # a retry of the same request is the same order
+            return self._show(old)
+        if self.paused:
+            return {"status": "refused", "why": ["The owner has paused trading."]}
+        if not (quantity > 0) or quantity == float("inf"):
+            return {"status": "refused", "why": ["The quantity must be above zero."]}
+        try:
+            q = self.price_of(symbol)
+        except Exception as e:      # noqa: BLE001
+            return {"status": "refused", "why": [f"No live price for {symbol}, so it can't be checked: {e}"]}
+        if self.clock() - q.at > OLD:
+            return {"status": "refused", "why": [f"{symbol} isn't trading now. Its last price is {round((self.clock() - q.at) / 3600, 1)} hours old."]}
+        limit = limit_price or round(q.ask * 1.002 if side == "buy" else q.bid * .998, 2)
+        text = f"{side.upper()} {quantity:g} {symbol} at {'up to' if side == 'buy' else 'no less than'} ${limit:,.2f} (about ${quantity * q.mid:,.0f}): {why}"
+        self._mark(q)
+        return ActionRequest(AGENT, symbol, side, float(quantity), float(limit), request_id), text
+
     def place(self, symbol: str, side: str, quantity: float, why: str, request_id: str, limit_price: float | None = None) -> dict:
         symbol, side = symbol.upper().strip(), side.lower().strip()
+        args = (symbol, side, quantity, why, request_id, limit_price)
         with self.lock:
-            for k, r in self.held.items():
-                if r["key"] == request_id:
-                    return self._held(k)
-            old = next((o for o in self.broker.orders() if o["idempotency_key"] == request_id), None)
-            if old:                                                # a retry of the same request is the same order
-                return self._show(old)
-            if self.paused:
-                return {"status": "refused", "why": ["The owner has paused trading."]}
-            if not (quantity > 0) or quantity == float("inf"):
-                return {"status": "refused", "why": ["The quantity must be above zero."]}
-            try:
-                q = self.price_of(symbol)
-            except Exception as e:      # noqa: BLE001
-                return {"status": "refused", "why": [f"No live price for {symbol}, so it can't be checked: {e}"]}
-            if self.clock() - q.at > OLD:
-                return {"status": "refused", "why": [f"{symbol} isn't trading now. Its last price is {round((self.clock() - q.at) / 3600, 1)} hours old."]}
-            limit = limit_price or round(q.ask * 1.002 if side == "buy" else q.bid * .998, 2)
-            text = f"{side.upper()} {quantity:g} {symbol} at {'up to' if side == 'buy' else 'no less than'} ${limit:,.2f} (about ${quantity * q.mid:,.0f}): {why}"
-            self._mark(q)
-            req = ActionRequest(AGENT, symbol, side, float(quantity), float(limit), request_id)
+            r = self._ready(*args)
+            if isinstance(r, dict):
+                return r
+            ctx = self.check.context(r[0], self.ledger.state, self.clock())
+            hopeless = any(p.hard and p.on_fail == "refuse" and p.check and p.check(ctx) for p in self.check.predicates)
+        found = None if hopeless else self._learned(symbol, side, r[1])      # takes a while, so others can trade meanwhile
+        with self.lock:
+            r = self._ready(*args)
+            if isinstance(r, dict):
+                return r
+            req, text = r
+            if found:
+                self.check._seq += 1
+                self.check.held[hold := f"hold-{self.check._seq}"] = req
+                return self._wait(hold, req, text, [found])
             a = self.check.admit(req)
             if a.decision == Decision.ALLOW:
                 return self._send(a.order_id, req, text)
             reasons = [*a.hard_reasons, *a.model_reasons]
             if a.decision == Decision.HOLD:
-                self.held[a.order_id] = {"key": request_id, "text": text, "why": reasons, "answer": None, "req": req}
-                self.tell(f"NEEDS YOU  {text}\n           Why: {'; '.join(reasons)}\n           Type: yes {a.order_id}   or   no {a.order_id}")
-                return self._held(a.order_id)
+                return self._wait(a.order_id, req, text, reasons)
             self.tell(f"REFUSED    {text}\n           Why: {'; '.join(reasons)}")
             return {"status": "refused", "why": reasons}
+
+    def _wait(self, hold: str, req: ActionRequest, text: str, reasons: list[str]) -> dict:
+        self.held[hold] = {"key": req.idempotency_key, "text": text, "why": reasons, "answer": None, "req": req}
+        self.tell(f"NEEDS YOU  {text}\n           Why: {'; '.join(reasons)}\n           Type: yes {hold}   or   no {hold}")
+        return self._held(hold)
+
+    def _learned(self, symbol: str, side: str, text: str) -> str | None:
+        """Why this order should wait for the owner. Not being able to check is a reason to wait for a purchase, not for a sale."""
+        try:
+            return self.halt(symbol) or (self.look.check(text, self.clock(), symbol) if self.look else None)
+        except Exception as e:      # noqa: BLE001
+            return f"OrderGuard couldn't check for new information ({e})." if side == "buy" else None
+
+    def save(self, source: str, title: str, text: str) -> dict:
+        """Something the agent read. It can make an order wait; it can't let one through."""
+        if not self.look:
+            return {"saved": False}
+        with self.lock:
+            n = self.look.mem.db.execute("SELECT count(*) FROM log").fetchone()[0]
+            return {"saved": self.look.mem.add(f"agent-{n + 1}", iso(self.clock()), "agent", source[:200], title[:300], text[:50000])}
 
     def cancel(self, order_id: str) -> dict:
         with self.lock:
@@ -125,6 +165,11 @@ class Gateway:
             return [self._show(o) for o in self.broker.orders()[-50:]] + [self._held(k) for k in self.held if self.held[k]["answer"] is None]
 
     # ---- what only the owner can do --------------------------------------------------------------------------------
+    def hear(self, text: str) -> None:
+        with self.lock:
+            n = self.look.mem.db.execute("SELECT count(*) FROM log").fetchone()[0]
+            self.look.mem.add(f"owner-{n + 1}", iso(self.clock()), "owner", "owner", "The owner said", text)
+
     def answer(self, hold_id: str, yes: bool) -> str:
         with self.lock:
             r = self.held.get(hold_id)
@@ -163,6 +208,19 @@ class Gateway:
                 if o["status"] != "accepted" and o["order_id"] not in self.told:
                     self.told.add(o["order_id"])
                     self.tell(f"{o['status'].upper():<10} {o['side'].upper()} {o['quantity']:g} {o['symbol']}" + (f" at ${o['price']:,.2f}" if o["price"] else f" {o['note'] or ''}"))
+
+    def recheck(self) -> None:
+        """Purchases still waiting in the market are looked at again when there is something new. If it's bad news, they are canceled."""
+        for o in [o for o in self.broker.orders() if o["status"] == "accepted" and o["side"] == "buy"] if self.look else []:
+            n = self.look.mem.db.execute("SELECT count(*) FROM log").fetchone()[0]
+            if self.looked.get(o["order_id"]) == n:
+                continue
+            why = self.look.check(f"BUY {o['quantity']:g} {o['symbol']} at up to ${o['limit_price']:,.2f}", self.clock())
+            self.looked[o["order_id"]] = n
+            if why:
+                with self.lock:
+                    self.broker.cancel(o["order_id"], why)
+                    self.sync()
 
     def _mark(self, q: Quote) -> None:
         if self.ledger.state.marks.get(q.symbol) != q.mid or self.clock() - self.ledger.state.marks_as_of > 30:

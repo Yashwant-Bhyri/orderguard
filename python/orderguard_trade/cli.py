@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import sys
 import threading
 import time
 from pathlib import Path
 
+from orderguard_memory import Memory
+
 from . import limits as X
 from .gateway import Gateway
+from .look import Look, filings, model
 
 PORT = 7333
 
@@ -45,6 +49,11 @@ def server(g: Gateway, port: int):
     def orders() -> list[dict]:
         """Every order and what really happened to it, from the account's own record."""
         return g.orders()
+
+    @m.tool()
+    def save_document(source: str, title: str, text: str) -> dict:
+        """Save something you read that could matter to an order later: a message, notice or article, word for word."""
+        return g.save(source, title, text)
     return m
 
 
@@ -85,6 +94,12 @@ def console(g: Gateway) -> None:
             continue
         if w[0] in ("yes", "no") and len(w) == 2:
             print(g.answer(w[1], w[0] == "yes"))
+        elif w[0] == "tell" and len(w) > 1:
+            if g.look:
+                g.hear(line.split(None, 1)[1].strip())
+                print("Saved. Every order is now checked against it.")
+            else:
+                print("That needs a model, and none is set.")
         elif w[0] in ("stop", "go"):
             g.paused = w[0] == "stop"
             print("Trading is stopped. Type go to allow it again." if g.paused else "Trading is allowed again.")
@@ -94,7 +109,7 @@ def console(g: Gateway) -> None:
         elif w[0] == "quit":
             return
         else:
-            print("Type: status, stop, go, quit, or yes/no with an order's id.")
+            print("Type: status, stop, go, quit, tell <anything it should know>, or yes/no with an order's id.")
     threading.Event().wait()            # no keyboard attached: keep serving
 
 
@@ -105,23 +120,33 @@ def main() -> None:
     a = p.parse_args()
     home = Path(os.environ.get("OG_TRADE_HOME") or Path.home() / ".orderguard" / "practice")
     c = X.load(home) or setup(home, a.yes)
-    g = Gateway(home, c, tell=lambda s: print(f"{time.strftime('%H:%M')}  {s}", flush=True))
+    m = model()
+    g = Gateway(home, c, tell=lambda s: print(f"{time.strftime('%H:%M')}  {s}", flush=True), look=Look(Memory(home / "memory.db"), m, lambda s: filings(s, home)) if m else None)
     import uvicorn
     s = uvicorn.Server(uvicorn.Config(server(g, a.port).streamable_http_app(), host="127.0.0.1", port=a.port, log_level="error"))
     threading.Thread(target=s.run, daemon=True).start()
 
     def keep():
-        while True:
+        for n in itertools.count(1):
             time.sleep(10)
             try:
                 if any(o["status"] == "accepted" for o in g.broker.orders()):
                     g.sync()
+                    if n % 30 == 0:
+                        g.recheck()
             except Exception as e:      # noqa: BLE001
                 print("Couldn't check the waiting orders, will try again:", e, flush=True)
     threading.Thread(target=keep, daemon=True).start()
+
+    def read():
+        while g.look:
+            g.look.refresh(c.trading["symbols"], time.time())
+            time.sleep(60)
+    threading.Thread(target=read, daemon=True).start()
     url = f"http://127.0.0.1:{a.port}/mcp"
     print(f"\nOrderGuard is running with practice money. Connect an agent from another window:\n\n  claude mcp add --transport http orderguard {url}\n  codex mcp add orderguard --url {url}\n\n"
-          "Then ask it to trade. Type status, stop, go or quit here at any time.\n", flush=True)
+          "Then ask it to trade. Here you can type status, stop, go, quit, or tell <anything it should know>.\n"
+          + ("" if m else "\nThe check for new information is OFF: no model is set. Put OG_MODEL_KEY or OPENCODE_API_KEY in the environment.\n"), flush=True)
     console(g)
 
 

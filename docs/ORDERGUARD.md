@@ -52,7 +52,7 @@ Each part has its own folder in [`docs/components/`](components/README.md) with 
 
 | Part | Where it lives | State |
 |---|---|---|
-| **Engine:** runs any model, many agents, saves its place | to build, on the OpenHands SDK (MIT). Its hooks fail open, so blocking stays in our gateway | not started |
+| **Engine:** runs any model, many agents, saves its place | to build on OpenCode (MIT): see [HARNESS.md](HARNESS.md). Blocking stays in our gateway | not started |
 | **Gateway:** the only holder of the broker connection | to build, from `orderguard_mcp/` and `orderguard_guard/broker.py`. Alpaca paper first, then Futu | first version works with a built-in practice account: `orderguard_trade/` |
 | **Order check** | `orderguard_guard/gate.py`, `orderguard_autonomy/admission.py` | built |
 | **Sharing cash and limits** | `orderguard_autonomy/state.py`, `supervise.py` | built, not run with live agents |

@@ -433,6 +433,9 @@ _world_class_l2 = world_class
 
 
 def world_class(level: str):  # noqa: F811
+    if level == "HJ":
+        from .jobs import JobsWorld
+        return JobsWorld
     if level in ("F0", "FW"):
         from .watched import FixedWorld, WatchedWorld
         return FixedWorld if level == "F0" else WatchedWorld

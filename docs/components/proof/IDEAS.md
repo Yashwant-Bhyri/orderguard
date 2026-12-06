@@ -10,3 +10,8 @@
 
 **4 December 2026, later**
 - **Code alone won't be enough** to check claims against sources at scale. Decision models can judge what words can't.
+
+**4 December 2026, harness**
+- **Every piece of data that comes back to the agent carries a signed source ID, and that ID is checked.**
+- A chain of events and dependencies over everything in memory, **rechecked in rotation on each larger unit of the clock**.
+- For now: **one continuous source of input data**, checked against the dependency (why) graph.

@@ -41,8 +41,8 @@ class PracticeBroker:
                         (order_id, key, o["symbol"], o["side"], o["quantity"], o["limit_price"], "rejected" if note else "accepted", at, note))
         self.db.commit()
 
-    def cancel(self, order_id: str) -> None:
-        self.db.execute("UPDATE orders SET status='canceled' WHERE order_id=? AND status='accepted'", (order_id,))
+    def cancel(self, order_id: str, note: str | None = None) -> None:
+        self.db.execute("UPDATE orders SET status='canceled', note=? WHERE order_id=? AND status='accepted'", (note, order_id))
         self.db.commit()
 
     def tick(self, q: Quote) -> None:

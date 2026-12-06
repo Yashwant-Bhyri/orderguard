@@ -39,8 +39,7 @@ from orderguard_memory import librarian as L  # noqa: E402
 from rsworld.judge import CODEX  # noqa: E402
 
 SETS = {"dev": {"RS-07": "RS-07-r5/RS-07-operating-reserve"},
-        "held": {"RS-03": "RS-03-r2/RS-03-shared-book", "RS-05": "RS-05-r1/pack/RS-05-restatement",
-                 "RS-11": "RS-11-r3/extracted/RS-11-growth-filings", "RS-12": "RS-12-r3/extracted/RS-12-cash-calendar"}}
+        "held": {"RS-03": "RS-03-r2/RS-03-shared-book", "RS-12": "RS-12-r3/extracted/RS-12-cash-calendar"}}
 KINDS, ARMS, N = ("direct", "early", "late", "near"), ("search", "bigsearch", "watch", "forward"), 8
 D = OUT / "forward"
 

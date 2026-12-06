@@ -3,8 +3,10 @@ import json
 
 import pytest
 
+from orderguard_memory import Memory
 from orderguard_trade import limits as X
 from orderguard_trade.gateway import Gateway
+from orderguard_trade.look import Look
 from orderguard_trade.prices import Quote
 
 
@@ -22,8 +24,8 @@ def w(tmp_path):
     w = World()
     w.home = tmp_path
     w.c = X.sign(tmp_path, X.limits(10_000, ["AAPL", "BTC-USD"], 1_000, .3))
-    w.said = []
-    w.start = lambda: Gateway(tmp_path, X.load(tmp_path), w.price, lambda: w.t, w.said.append)
+    w.said, w.look, w.halt = [], None, None
+    w.start = lambda: Gateway(tmp_path, X.load(tmp_path), w.price, lambda: w.t, w.said.append, look=w.look, halt=lambda s: w.halt)
     w.g = w.start()
     return w
 
@@ -124,3 +126,78 @@ def test_changed_limits_or_history_stop_everything(w):
 
 def test_coins_trade_in_fractions(w):
     assert buy(w.g, .01, s="BTC-USD")["status"] == "filled"
+
+
+# ---- new information ---------------------------------------------------------------------------------------------------
+
+def knows(w, answer):
+    """A model that answers as told, and remembers what it was asked."""
+    w.asked = []
+
+    def ask(p):
+        w.asked.append(p)
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps({"answer": answer, "sources": []})
+    w.look = Look(Memory(), ask)
+    w.g = w.start()
+    return w.g
+
+
+def test_bad_news_makes_an_order_wait_for_the_owner(w):
+    g = knows(w, "stop: the exchange is closed that day")
+    g.hear("hello")
+    r = buy(g)
+    assert r["status"] == "waiting_for_owner" and r["why"] == ["the exchange is closed that day"] and not g.broker.orders()
+    g.answer(r["id"], True)
+    assert buy(g)["status"] == "filled"
+
+
+def test_the_owners_words_are_always_in_front_of_the_check(w):
+    g = knows(w, "go")
+    g.hear("Never buy Apple on a Friday")
+    assert buy(g)["status"] == "filled" and "Never buy Apple on a Friday" in w.asked[0]
+    assert "Never buy Apple" in g.account()["the_owner_said"][0]
+
+
+def test_no_check_is_made_for_an_order_the_limits_refuse_anyway(w):
+    g = knows(w, "go")
+    g.hear("hello")
+    assert buy(g, 40)["status"] == "refused" and not w.asked
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("down"), "maybe"])
+def test_when_it_cannot_check_a_purchase_waits_and_a_sale_goes_through(w, answer):
+    buy(w.g)
+    g = knows(w, answer)
+    g.hear("hello")
+    assert buy(g, key="k2")["status"] == "waiting_for_owner"
+    assert g.place("AAPL", "sell", 5, "out", "k3")["status"] == "filled"
+
+
+def test_a_halted_stock_waits_without_any_model(w):
+    w.halt = "Trading in AAPL has been halted"
+    assert buy(w.start())["why"] == ["Trading in AAPL has been halted"]
+
+
+def test_news_about_a_waiting_purchase_cancels_it(w):
+    g = knows(w, "go")
+    r = buy(g, 9, limit_price=99.0)
+    g.save("email", "Notice", "The sale is off")
+    g.look.ask = lambda p: json.dumps({"answer": "stop: the sale is off"})
+    g.recheck()
+    assert g.orders()[0]["status"] == "canceled" and g.orders()[0]["note"] == "the sale is off" and not g.ledger.state.reservations
+    assert r["order_id"] == g.orders()[0]["order_id"]
+
+
+def test_a_source_that_fails_never_slows_orders_but_a_day_without_news_makes_purchases_wait(w):
+    g = knows(w, "go")
+    g.hear("hello")
+    g.look.news = lambda s: []
+    g.look.refresh(["AAPL"], w.t)
+    g.look.news = lambda s: (_ for _ in ()).throw(OSError("slow"))
+    w.t += 3600
+    g.look.refresh(["AAPL"], w.t)
+    assert buy(g)["status"] == "filled"
+    w.t += 86400
+    assert "hasn't been readable" in buy(g, key="k2")["why"][0]
