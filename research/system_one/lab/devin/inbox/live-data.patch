@@ -1,0 +1,874 @@
+--- /dev/null
++++ b/python/orderguard_guard/livedata.py
+@@ -0,0 +1,371 @@
++"""Live data with provenance: a value is usable only with its source and the time it was true.
++
++`fetch(kind, symbol)` must return one reading mapping, or a non-empty list of reading mappings for independent
++sources.  The only reading schema is `{"value": ..., "source": ..., "as_of": ...}` with no extra keys.  `as_of`
++(and the clock's result) must be a timezone-aware datetime; naive local times are rejected rather than guessed.
++`get` returns a fresh `Reading` or raises `Unavailable`.  `must_be_fresh(order)` never raises: an order waits for
++fresh data unless trusted broker positions prove that it only reduces risk, in which case the last known price may
++be used and the substitution is stated plainly.
++"""
++from __future__ import annotations
++
++import datetime as dt
++import math
++import statistics
++import threading
++from collections.abc import Mapping
++from dataclasses import dataclass
++from typing import Any
++
++UTC = dt.timezone.utc
++_UNSET = object()
++
++
++@dataclass(frozen=True)
++class Reading:
++    """One usable reading. `as_of` is when the value was true; `fetched_at` is when this process fetched it."""
++    value: Any
++    source: str
++    as_of: dt.datetime
++    fetched_at: dt.datetime
++
++
++class Unavailable(Exception):
++    """The requested reading cannot be trusted now."""
++
++    def __init__(self, kind: str, symbol: str, reason: str):
++        self.kind, self.symbol, self.reason = kind, symbol, reason
++        super().__init__(f"{kind} for {symbol} is unavailable: {reason}")
++
++
++class _Flight:
++    """One in-flight fetch shared by concurrent callers for the same key."""
++
++    def __init__(self):
++        self.done = threading.Event()
++        self.reading: Reading | None = None
++        self.error: Unavailable | None = None
++
++
++def _num(value) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    try:
++        out = float(value)
++    except (OverflowError, ValueError):
++        return None
++    return out if math.isfinite(out) else None
++
++
++def _time(value) -> dt.datetime:
++    """Canonical UTC time; only a timezone-aware datetime is unambiguous enough for money."""
++    if not isinstance(value, dt.datetime):
++        raise ValueError(f"not a timezone-aware datetime: {value!r}")
++    if value.tzinfo is None or value.utcoffset() is None:
++        raise ValueError("the time has no timezone, so it cannot be compared safely")
++    return value.astimezone(UTC)
++
++
++def _iso(t: dt.datetime) -> str:
++    return t.isoformat().replace("+00:00", "Z")
++
++
++def _text(value) -> str:
++    return str(value)[:120] or type(value).__name__
++
++
++class LiveData:
++    """Freshness cache around an injected synchronous fetcher.
++
++    `positions` is optional but is the only evidence used for risk reduction: pass a trusted callable such as
++    `broker.positions`, returning `{SYMBOL: net quantity}`. Agent-supplied order fields are never evidence.
++    `max_clock_skew_s` is only the future-timestamp allowance. Source comparison is independent of it.
++    """
++
++    def __init__(self, fetch, max_age_s, clock, *, positions=None, max_clock_skew_s=0.0,
++                 max_source_disagreement=None, max_source_disagreement_pct=_UNSET):
++        if max_source_disagreement_pct is _UNSET:
++            max_source_disagreement_pct = None if max_source_disagreement is not None else 1.0
++        if not callable(fetch) or not callable(clock):
++            raise TypeError("fetch and clock must be callable")
++        if positions is not None and not callable(positions):
++            raise TypeError("positions must be a callable returning the broker's positions")
++        for name, value in (("max_age_s", max_age_s), ("max_clock_skew_s", max_clock_skew_s)):
++            if _num(value) is None or float(value) < 0:
++                raise ValueError(f"{name} must be a finite non-negative number")
++        for name, value in (("max_source_disagreement", max_source_disagreement),
++                            ("max_source_disagreement_pct", max_source_disagreement_pct)):
++            if value is not None and (_num(value) is None or float(value) < 0):
++                raise ValueError(f"{name} must be a finite non-negative number or None")
++        self.fetch, self.clock, self.positions = fetch, clock, positions
++        self.max_age_s, self.max_clock_skew_s = float(max_age_s), float(max_clock_skew_s)
++        self.max_source_disagreement = None if max_source_disagreement is None else float(max_source_disagreement)
++        self.max_source_disagreement_pct = None if max_source_disagreement_pct is None else float(max_source_disagreement_pct)
++        self._lock = threading.Lock()
++        self._cache: dict[tuple[str, str], Reading] = {}
++        self._by_source: dict[tuple[str, str], dict[str, Reading]] = {}
++        self._flights: dict[tuple[str, str], _Flight] = {}
++        self._last_clock: dt.datetime | None = None
++
++    def get(self, kind, symbol) -> Reading:
++        """A fresh reading. A failed refresh raises `Unavailable`; the previous value is never returned instead."""
++        kind, symbol = self._parts(kind, symbol)
++        key = (kind, symbol)
++        now = self._now(kind, symbol)
++        with self._lock:
++            cached = self._cache.get(key)
++            if cached is not None and self._problem(cached, now) is None:
++                return cached
++            flight = self._flights.get(key)
++            owner = flight is None
++            if owner:
++                flight = _Flight()
++                self._flights[key] = flight
++        if owner:
++            try:
++                flight.reading = self._fetch_valid(kind, symbol)
++            except Unavailable as e:
++                flight.error = e
++            except Exception as e:      # fail closed: a data-path fault is unavailable data
++                flight.error = Unavailable(kind, symbol, f"the fetch could not be checked safely ({type(e).__name__}: {_text(e)})")
++            finally:
++                with self._lock:
++                    if self._flights.get(key) is flight:
++                        del self._flights[key]
++                flight.done.set()
++        else:
++            flight.done.wait()
++        if flight.error is not None:
++            raise flight.error
++        if flight.reading is None:
++            raise Unavailable(kind, symbol, "the concurrent fetch finished without a result")
++        return flight.reading
++
++    def last_known(self, kind, symbol) -> Reading | None:
++        """The newest reading that once passed validation, however old. Provenance remains attached."""
++        try:
++            key = self._parts(kind, symbol)
++        except Unavailable:
++            return None
++        with self._lock:
++            return self._cache.get(key)
++
++    def must_be_fresh(self, order) -> dict:
++        """`{"decision": "allow"|"hold", "readings", "reasons", "checks"}` for the order path; never raises."""
++        try:
++            return self._must_be_fresh(order)
++        except Exception as e:      # the order path fails closed even on an implementation fault
++            return self._order_hold(f"The freshness check failed ({type(e).__name__}), so the order must wait.")
++
++    def _must_be_fresh(self, order) -> dict:
++        if not isinstance(order, dict):
++            return self._order_hold("The order is not a mapping, so the data it relies on cannot be known.")
++        symbol = self._order_symbol(order)
++        if symbol is None:
++            return self._order_hold("The order has no usable symbol, so the data it relies on cannot be known.")
++        deps, problem = self._dependencies(order, symbol)
++        if problem:
++            return self._order_hold(problem, symbol)
++        risk_reducing = self._only_reduces_risk(order, symbol)
++        readings: dict[str, Reading] = {}
++        reasons: list[str] = []
++        last_known: list[str] = []
++        for kind, dep_symbol in deps:
++            label = f"{kind}:{dep_symbol}"
++            try:
++                readings[label] = self.get(kind, dep_symbol)
++            except Exception as e:
++                err = e if isinstance(e, Unavailable) else Unavailable(kind, dep_symbol, f"the freshness check failed ({type(e).__name__})")
++                last = self.last_known(kind, dep_symbol) if risk_reducing and kind == "price" else None
++                if last is not None:
++                    readings[label] = last
++                    last_known.append(label)
++                    reasons.append(f"The live price for {dep_symbol} is unavailable ({err.reason}); trusted positions show this order only "
++                                   f"reduces risk, so the decision uses the last known price from {last.source}, true as of {_iso(last.as_of)} "
++                                   f"and fetched at {_iso(last.fetched_at)}.")
++                else:
++                    if risk_reducing and kind == "price":
++                        why = "; trusted positions show that it only reduces risk, but there is no last known price for the order to use"
++                    elif kind == "price":
++                        why = "; trusted positions do not show that it only reduces risk"
++                    else:
++                        why = ""
++                    reasons.append(str(err) + why + ".")
++        missing = [f"{k}:{s}" for k, s in deps if f"{k}:{s}" not in readings]
++        checks = {"dependencies": [{"kind": k, "symbol": s, "key": f"{k}:{s}"} for k, s in deps],
++                  "last_known": last_known, "risk_reducing": risk_reducing}
++        if missing:
++            return {"decision": "hold", "readings": {}, "reasons": reasons, "checks": checks}
++        return {"decision": "allow", "readings": readings, "reasons": reasons, "checks": checks}
++
++    def _fetch_valid(self, kind: str, symbol: str) -> Reading:
++        key = (kind, symbol)
++        try:
++            raw = self.fetch(kind, symbol)
++        except Unavailable:
++            raise
++        except Exception as e:
++            raise Unavailable(kind, symbol, f"the source failed ({type(e).__name__}: {_text(e)})") from e
++        fetched_at = self._now(kind, symbol)
++        if isinstance(raw, list):
++            if not raw:
++                raise Unavailable(kind, symbol, "the source reply is not usable: it is an empty list of readings")
++            items = raw
++        else:
++            items = [raw]
++        with self._lock:
++            previous = dict(self._by_source.get(key, {}))
++        readings = [self._one(item, kind, symbol, fetched_at) for item in items]
++        if len({r.source for r in readings}) != len(readings):
++            raise Unavailable(kind, symbol, "the source reply is not usable: two readings use the same source")
++        for reading in readings:
++            prior = previous.get(reading.source)
++            if prior is not None and prior.as_of == reading.as_of:
++                raise Unavailable(kind, symbol, f"the source keeps repeating the same time {_iso(reading.as_of)}")
++            problem = self._problem(reading, fetched_at)
++            if problem is not None:
++                raise Unavailable(kind, symbol, problem)
++            for other in previous.values():
++                if other.source != reading.source and self._disagrees(reading.value, other.value):
++                    raise Unavailable(kind, symbol, f"sources {other.source} and {reading.source} disagree: {other.value!r} versus {reading.value!r}")
++        out = self._combine(readings, kind, symbol)
++        with self._lock:
++            by_source = self._by_source.setdefault(key, {})
++            for reading in readings:
++                by_source[reading.source] = reading
++            self._cache[key] = out
++        return out
++
++    def _one(self, raw, kind: str, symbol: str, fetched_at: dt.datetime) -> Reading:
++        def bad(why):
++            raise Unavailable(kind, symbol, f"the source reply is not usable: {why}")
++        required = {"value", "source", "as_of"}
++        if not isinstance(raw, Mapping) or set(raw) != required:
++            bad('it must be exactly {"value", "source", "as_of"}')
++        value, source, as_of = raw["value"], raw["source"], raw["as_of"]
++        if value is None:
++            bad("it has no value")
++        if isinstance(value, (int, float)) and not isinstance(value, bool) and _num(value) is None:
++            bad("the value is not finite")
++        if kind == "price" and (_num(value) is None or float(value) <= 0):
++            bad(f"the price value {value!r} is not a positive finite number")
++        if not isinstance(source, str) or not source.strip():
++            bad("it has no source")
++        try:
++            at = _time(as_of)
++        except ValueError as e:
++            bad(str(e))
++        return Reading(value, source.strip(), at, fetched_at)
++
++    def _combine(self, readings: list[Reading], kind: str, symbol: str) -> Reading:
++        if len(readings) == 1:
++            return readings[0]
++        for i, a in enumerate(readings):
++            for b in readings[i + 1:]:
++                if self._disagrees(a.value, b.value):
++                    raise Unavailable(kind, symbol, f"sources {a.source} and {b.source} disagree: {a.value!r} versus {b.value!r}")
++        nums = [_num(r.value) for r in readings]
++        if all(n is not None for n in nums):
++            value: Any = float(statistics.median(nums))
++        elif all(r.value == readings[0].value for r in readings):
++            value = readings[0].value
++        else:
++            first = readings[0]
++            other = next(r for r in readings[1:] if r.value != first.value)
++            raise Unavailable(kind, symbol, f"sources {first.source} and {other.source} disagree: {first.value!r} versus {other.value!r}")
++        return Reading(value, "+".join(sorted(r.source for r in readings)), min(r.as_of for r in readings),
++                       max(r.fetched_at for r in readings))
++
++    def _disagrees(self, a, b) -> bool:
++        na, nb = _num(a), _num(b)
++        if na is None or nb is None:
++            return a != b
++        diff = abs(na - nb)
++        if self.max_source_disagreement is not None and diff > self.max_source_disagreement + 1e-12:
++            return True
++        if self.max_source_disagreement_pct is not None:
++            base = min(abs(na), abs(nb))
++            pct = 100.0 if base == 0 and diff else (diff / base * 100.0 if base else 0.0)
++            return pct > self.max_source_disagreement_pct + 1e-12
++        return False
++
++    def _problem(self, reading: Reading, now: dt.datetime) -> str | None:
++        future = (reading.as_of - now).total_seconds()
++        if future > self.max_clock_skew_s + 1e-9:
++            return (f"its time {_iso(reading.as_of)} is {future:.3f} seconds in the future by the local clock "
++                    f"(more than the {self.max_clock_skew_s:g} second clock-skew allowance)")
++        age = max(0.0, (now - reading.as_of).total_seconds())
++        if age > self.max_age_s + 1e-9:
++            return f"the reading is stale: it was true as of {_iso(reading.as_of)}, {age:.3f} seconds ago, over its {self.max_age_s:g} second limit"
++        return None
++
++    def _now(self, kind: str, symbol: str) -> dt.datetime:
++        try:
++            value = self.clock()
++        except Exception as e:
++            raise Unavailable(kind, symbol, f"the clock failed ({type(e).__name__}: {_text(e)})") from e
++        try:
++            out = _time(value)
++        except ValueError as e:
++            raise Unavailable(kind, symbol, f"the clock returned an unusable time ({e})") from e
++        with self._lock:
++            if self._last_clock is not None and out < self._last_clock:
++                raise Unavailable(kind, symbol, f"the clock moved backwards from {_iso(self._last_clock)} to {_iso(out)}")
++            self._last_clock = out if self._last_clock is None else max(self._last_clock, out)
++        return out
++
++    @staticmethod
++    def _symbol(raw) -> str | None:
++        return raw.strip().upper() if isinstance(raw, str) and raw.strip() else None
++
++    def _parts(self, kind, symbol) -> tuple[str, str]:
++        k = kind.strip().lower() if isinstance(kind, str) else ""
++        s = self._symbol(symbol)
++        if not k or s is None:
++            raise Unavailable(str(kind), str(symbol), "the kind or symbol is missing, so the reading cannot be identified")
++        return k, s
++
++    @classmethod
++    def _order_symbol(cls, order: dict) -> str | None:
++        values = []
++        for name in ("symbol", "ticker"):
++            if name in order:
++                value = cls._symbol(order.get(name))
++                if value is None:
++                    return None
++                values.append(value)
++        return values[0] if values and len(set(values)) == 1 else None
++
++    @staticmethod
++    def _order_hold(reason: str, symbol: str | None = None) -> dict:
++        dep = [] if symbol is None else [{"kind": "price", "symbol": symbol, "key": f"price:{symbol}"}]
++        return {"decision": "hold", "readings": {}, "reasons": [reason],
++                "checks": {"dependencies": dep, "last_known": [], "risk_reducing": False}}
++
++    def _dependencies(self, order: dict, symbol: str) -> tuple[list[tuple[str, str]], str | None]:
++        out, seen = [("price", symbol)], {("price", symbol)}
++        raw = order.get("data_dependencies", [])
++        if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
++            return [], "The order's data_dependencies must be a list of data kinds, so the data it relies on cannot be known."
++        for entry in raw:
++            dep = (entry.strip().lower(), symbol)
++            if dep not in seen:
++                seen.add(dep)
++                out.append(dep)
++        return out, None
++
++    def _only_reduces_risk(self, order: dict, symbol: str) -> bool:
++        if self.positions is None:
++            return False
++        try:
++            positions = self.positions()
++        except Exception:
++            return False
++        if not isinstance(positions, Mapping):
++            return False
++        position, qty = _num(positions.get(symbol)), _num(order.get("quantity"))
++        side = str(order.get("side", "")).strip().lower()
++        if position is None or qty is None or qty <= 0:
++            return False
++        return ((position > 0 and side == "sell" and qty <= position + 1e-12) or
++                (position < 0 and side == "buy" and qty <= -position + 1e-12))
+--- /dev/null
++++ b/python/tests/guard/test_livedata.py
+@@ -0,0 +1,497 @@
++"""Live data freshness: provenance, fail-closed refresh, source disagreement and concurrent access."""
++from __future__ import annotations
++
++import datetime as dt
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from orderguard_guard.livedata import LiveData, Reading, Unavailable
++
++UTC = dt.timezone.utc
++T0 = dt.datetime(2026, 3, 2, 15, 0, 0, tzinfo=UTC)
++
++
++class Clock:
++    def __init__(self, at=T0):
++        self.at = at
++
++    def __call__(self):
++        return self.at
++
++    def advance(self, seconds):
++        self.at += dt.timedelta(seconds=seconds)
++
++
++def payload(value, source="feed-a", at=T0):
++    return {"value": value, "source": source, "as_of": at}
++
++
++def test_a_fresh_reading_carries_value_source_and_both_times_and_is_cached():
++    clock = Clock()
++    calls = []
++
++    def fetch(kind, symbol):
++        calls.append((kind, symbol))
++        return payload(222.7, at=clock())
++
++    live = LiveData(fetch, 30, clock)
++    r = live.get("price", "aapl")
++    assert isinstance(r, Reading)
++    assert r.value == 222.7 and r.source == "feed-a" and r.as_of == T0 and r.fetched_at == T0
++    assert live.get("price", "AAPL") is r
++    assert calls == [("price", "AAPL")]
++
++
++def test_a_reading_exactly_at_its_limit_is_fresh_but_one_past_it_is_not():
++    clock = Clock()
++    calls = []
++
++    def fetch(kind, symbol):
++        calls.append(1)
++        return payload(222.7, at=clock())
++
++    live = LiveData(fetch, 30, clock)
++    live.get("price", "AAPL")
++    clock.advance(30)
++    assert live.get("price", "AAPL").value == 222.7 and len(calls) == 1
++    clock.advance(0.001)
++    assert live.get("price", "AAPL").value == 222.7 and len(calls) == 2
++
++
++def test_a_first_reading_that_is_already_old_is_never_returned():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=T0 - dt.timedelta(seconds=31)), 30, clock)
++    with pytest.raises(Unavailable, match="stale"):
++        live.get("price", "AAPL")
++    assert live.last_known("price", "AAPL") is None
++
++
++def test_a_stale_reading_is_refetched_before_it_is_returned():
++    clock = Clock()
++    values = [222.7, 223.1]
++
++    def fetch(kind, symbol):
++        return payload(values.pop(0), at=clock())
++
++    live = LiveData(fetch, 30, clock)
++    assert live.get("price", "AAPL").value == 222.7
++    clock.advance(31)
++    r = live.get("price", "AAPL")
++    assert r.value == 223.1 and r.as_of == T0 + dt.timedelta(seconds=31)
++
++
++def test_a_failed_refresh_raises_unavailable_and_never_returns_the_old_value():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock)
++    assert live.get("price", "AAPL").value == 222.7
++
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live.fetch = broken
++    clock.advance(31)
++    with pytest.raises(Unavailable, match="price.*AAPL.*feed down"):
++        live.get("price", "AAPL")
++
++
++def test_refetching_the_same_old_time_does_not_make_it_fresh():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=T0), 30, clock)
++    assert live.get("price", "AAPL").value == 222.7
++    clock.advance(31)
++    with pytest.raises(Unavailable, match="repeating the same time"):
++        live.get("price", "AAPL")
++
++
++def test_a_time_far_in_the_future_is_rejected_but_small_clock_skew_is_tolerated():
++    clock = Clock()
++    future = LiveData(lambda kind, symbol: payload(222.7, at=clock() + dt.timedelta(seconds=10)), 30, clock,
++                      max_clock_skew_s=2)
++    with pytest.raises(Unavailable, match="future"):
++        future.get("price", "AAPL")
++
++    skewed = LiveData(lambda kind, symbol: payload(222.7, at=clock() + dt.timedelta(seconds=1)), 30, clock,
++                      max_clock_skew_s=2)
++    assert skewed.get("price", "AAPL").value == 222.7
++
++
++def test_iso_epoch_and_other_time_representations_are_outside_the_declared_schema():
++    for bad in (T0.isoformat(), T0.timestamp(), "2026-03-02T15:00:00+00:00"):
++        live = LiveData(lambda kind, symbol, bad=bad: payload(222.7, at=bad), 30, Clock())
++        with pytest.raises(Unavailable, match="timezone-aware datetime"):
++            live.get("price", "AAPL")
++    with pytest.raises(Unavailable, match="timezone-aware datetime"):
++        LiveData(lambda kind, symbol: payload(222.7), 30, lambda: T0.timestamp()).get("price", "AAPL")
++
++
++def test_a_naive_local_clock_cannot_make_an_old_utc_price_look_fresh():
++    # The reported failure shape: an aware 15:00 UTC price and a naive 15:30 New York clock when UTC is 20:30.
++    clock = lambda: dt.datetime(2026, 3, 2, 15, 30)
++    live = LiveData(lambda kind, symbol: payload(222.7, at=T0), 3600, clock)
++    with pytest.raises(Unavailable, match="timezone"):
++        live.get("price", "AAPL")
++
++
++def test_a_naive_source_time_is_rejected_instead_of_being_labelled_utc():
++    naive_iso = "2026-03-02T15:00:00"
++    for bad in (T0.replace(tzinfo=None), naive_iso):
++        live = LiveData(lambda kind, symbol, bad=bad: payload(222.7, at=bad), 30, Clock())
++        with pytest.raises(Unavailable, match="timezone"):
++            live.get("price", "AAPL")
++
++
++def test_aware_times_in_different_zones_are_compared_by_absolute_time():
++    new_york = dt.timezone(dt.timedelta(hours=-5))
++    as_of = dt.datetime(2026, 3, 2, 15, 30, tzinfo=new_york)       # 20:30 UTC
++    clock = Clock(dt.datetime(2026, 3, 2, 21, 0, tzinfo=UTC))      # exactly 30 minutes later
++    live = LiveData(lambda kind, symbol: payload(222.7, at=as_of), 1800, clock)
++    assert live.get("price", "AAPL").as_of == as_of.astimezone(UTC)
++
++
++def test_a_clock_that_moves_backwards_fails_closed_even_when_a_cache_entry_exists():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock)
++    assert live.get("price", "AAPL").value == 222.7
++    clock.at -= dt.timedelta(seconds=1)
++    with pytest.raises(Unavailable, match="moved backwards"):
++        live.get("price", "AAPL")
++
++
++def test_an_unusable_clock_or_missing_provenance_fails_closed():
++    with pytest.raises(Unavailable, match="clock"):
++        LiveData(lambda kind, symbol: payload(222.7), 30, lambda: object()).get("price", "AAPL")
++    for bad in ({"value": 222.7, "as_of": T0}, {"value": 222.7, "source": "feed-a"}, {"source": "feed-a", "as_of": T0}):
++        with pytest.raises(Unavailable):
++            LiveData(lambda kind, symbol, bad=bad: bad, 30, Clock()).get("price", "AAPL")
++
++
++@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, 0.0, True])
++def test_a_price_that_is_not_a_positive_finite_number_is_unavailable(bad):
++    with pytest.raises(Unavailable, match="price"):
++        LiveData(lambda kind, symbol: payload(bad, at=T0), 30, Clock()).get("price", "AAPL")
++
++
++def test_only_the_declared_reading_schema_is_accepted():
++    good = {"value": 222.7, "source": "feed-a", "as_of": T0}
++    bad_replies = [
++        {"price": 222.7, "source": "feed-a", "as_of": T0},
++        {**good, "venue": "feed-a"},
++        {"sources": {"feed-a": {"value": 222.7, "as_of": T0}}},
++        {"readings": [good]},
++        (222.7, T0, "feed-a"),
++        SimpleNamespace(value=222.7, source="feed-a", as_of=T0),
++    ]
++    for bad in bad_replies:
++        with pytest.raises(Unavailable, match="exactly"):
++            LiveData(lambda kind, symbol, bad=bad: bad, 30, Clock()).get("price", "AAPL")
++
++
++def test_agreeing_sources_are_combined_and_disagreeing_sources_are_unavailable():
++    def agreeing(kind, symbol):
++        return [payload(100.0, "feed-a"), payload(100.5, "feed-b")]
++
++    r = LiveData(agreeing, 30, Clock(), max_source_disagreement_pct=1.0).get("price", "AAPL")
++    assert r.value == pytest.approx(100.25) and r.source == "feed-a+feed-b"
++
++    def disagreeing(kind, symbol):
++        return [payload(100.0, "feed-a"), payload(102.0, "feed-b")]
++
++    with pytest.raises(Unavailable, match="disagree"):
++        LiveData(disagreeing, 30, Clock(), max_source_disagreement_pct=1.0).get("price", "AAPL")
++
++
++def test_sources_disagreeing_by_more_than_the_limit_fail_even_with_zero_allowed_clock_skew():
++    clock = Clock()
++    replies = iter([payload(100.0, "feed-a", T0), payload(120.0, "feed-b", T0 + dt.timedelta(milliseconds=1))])
++
++    def fetch(kind, symbol):
++        return next(replies)
++
++    live = LiveData(fetch, 0, clock, max_clock_skew_s=0, max_source_disagreement_pct=1.0)
++    assert live.get("price", "AAPL").value == 100.0
++    clock.advance(0.001)
++    with pytest.raises(Unavailable, match="disagree"):
++        live.get("price", "AAPL")
++
++
++def test_sources_arriving_together_are_compared_even_when_their_timestamps_differ():
++    def fetch(kind, symbol):
++        return [payload(100.0, "feed-a", T0 - dt.timedelta(milliseconds=1)), payload(120.0, "feed-b", T0)]
++
++    with pytest.raises(Unavailable, match="disagree"):
++        LiveData(fetch, 30, Clock(), max_clock_skew_s=0, max_source_disagreement_pct=1.0).get("price", "AAPL")
++
++
++def test_a_future_time_from_any_one_source_is_rejected():
++    def fetch(kind, symbol):
++        return [payload(100.0, "feed-a", T0), payload(100.1, "feed-b", T0 + dt.timedelta(seconds=10))]
++
++    with pytest.raises(Unavailable, match="future"):
++        LiveData(fetch, 30, Clock(), max_clock_skew_s=2).get("price", "AAPL")
++
++
++def test_absolute_source_disagreement_is_enforced():
++    def fetch(kind, symbol):
++        return [payload(100.0, "feed-a"), payload(100.6, "feed-b")]
++
++    with pytest.raises(Unavailable, match="disagree"):
++        LiveData(fetch, 30, Clock(), max_source_disagreement=0.5).get("price", "AAPL")
++
++
++def test_duplicate_sources_in_one_reply_are_rejected():
++    def fetch(kind, symbol):
++        return [payload(100.0, "feed-a"), payload(100.1, "feed-a")]
++
++    with pytest.raises(Unavailable, match="same source"):
++        LiveData(fetch, 30, Clock()).get("price", "AAPL")
++
++
++def test_many_threads_share_one_refresh():
++    clock = Clock()
++    calls = 0
++    entered, release, start = threading.Event(), threading.Event(), threading.Barrier(9)
++
++    def fetch(kind, symbol):
++        nonlocal calls
++        calls += 1
++        entered.set()
++        assert release.wait(2)
++        return payload(222.7, at=clock())
++
++    live = LiveData(fetch, 30, clock)
++    out, errors = [], []
++
++    def ask():
++        try:
++            start.wait()
++            out.append(live.get("price", "AAPL"))
++        except Exception as e:  # pragma: no cover - reported by the assertions below
++            errors.append(e)
++
++    threads = [threading.Thread(target=ask) for _ in range(8)]
++    for t in threads:
++        t.start()
++    start.wait()
++    assert entered.wait(2)
++    threading.Event().wait(0.05)
++    release.set()
++    for t in threads:
++        t.join(2)
++    assert not errors and len(out) == 8 and calls == 1
++    assert all(r.value == 222.7 for r in out)
++
++
++def test_many_threads_share_one_failed_fetch():
++    clock = Clock()
++    calls = 0
++    entered, release, start = threading.Event(), threading.Event(), threading.Barrier(5)
++
++    def fetch(kind, symbol):
++        nonlocal calls
++        calls += 1
++        entered.set()
++        assert release.wait(2)
++        raise ConnectionError("feed down")
++
++    live = LiveData(fetch, 30, clock)
++    errors = []
++
++    def ask():
++        try:
++            start.wait()
++            live.get("price", "AAPL")
++        except Exception as e:
++            errors.append(e)
++
++    threads = [threading.Thread(target=ask) for _ in range(4)]
++    for t in threads:
++        t.start()
++    start.wait()
++    assert entered.wait(2)
++    threading.Event().wait(0.05)
++    release.set()
++    for t in threads:
++        t.join(2)
++    assert calls == 1 and len(errors) == 4 and all(isinstance(e, Unavailable) for e in errors)
++
++
++def test_must_be_fresh_returns_the_price_reading_an_order_relies_on():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock)
++    r = live.must_be_fresh({"symbol": "AAPL", "side": "buy", "quantity": 1, "limit_price": 222.7})
++    assert r["decision"] == "allow" and r["reasons"] == []
++    assert r["readings"]["price:AAPL"].value == 222.7
++
++
++def test_must_be_fresh_holds_with_the_reason_when_the_price_is_unavailable():
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live = LiveData(broken, 30, Clock())
++    r = live.must_be_fresh({"ticker": "AAPL", "side": "buy", "quantity": 1, "limit_price": 222.7})
++    assert r["decision"] == "hold" and r["readings"] == {}
++    assert any("feed down" in x for x in r["reasons"])
++
++
++def test_a_position_closing_order_may_use_the_last_known_price_and_says_so():
++    clock = Clock()
++    positions = {"AAPL": 10}
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock, positions=lambda: positions)
++    order = {"symbol": "AAPL", "side": "sell", "quantity": 5, "limit_price": 222.7}
++    first = live.must_be_fresh(order)["readings"]["price:AAPL"]
++
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live.fetch = broken
++    clock.advance(120)
++    r = live.must_be_fresh(order)
++    assert r["decision"] == "allow" and r["readings"]["price:AAPL"] is first
++    assert r["checks"]["last_known"] == ["price:AAPL"] and r["checks"]["risk_reducing"] is True
++    assert any("last known price" in x and "trusted positions" in x for x in r["reasons"])
++
++    ordinary = dict(order, side="buy")
++    assert live.must_be_fresh(ordinary)["decision"] == "hold"
++
++
++def test_a_bare_reduce_only_claim_is_not_evidence_and_a_risk_increasing_buy_must_wait():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock)
++    order = {"symbol": "AAPL", "side": "buy", "quantity": 1000, "reduce_only": True}
++    assert live.must_be_fresh(order)["decision"] == "allow"
++
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live.fetch = broken
++    clock.advance(120)
++    r = live.must_be_fresh(order)
++    assert r["decision"] == "hold" and r["readings"] == {}
++    assert r["checks"]["risk_reducing"] is False and r["checks"]["last_known"] == []
++
++
++def test_even_with_a_position_a_reduce_only_claim_does_not_make_a_risk_increasing_buy_eligible():
++    clock = Clock()
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock, positions=lambda: {"AAPL": 10})
++    order = {"symbol": "AAPL", "side": "buy", "quantity": 1, "reduce_only": True}
++    assert live.must_be_fresh(order)["decision"] == "allow"
++
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live.fetch = broken
++    clock.advance(120)
++    r = live.must_be_fresh(order)
++    assert r["decision"] == "hold" and r["checks"]["risk_reducing"] is False
++
++
++def test_a_risk_reducing_order_without_any_last_known_price_must_wait():
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live = LiveData(broken, 30, Clock(), positions=lambda: {"AAPL": 10})
++    r = live.must_be_fresh({"symbol": "AAPL", "side": "sell", "quantity": 1})
++    assert r["decision"] == "hold" and any("no last known price" in x for x in r["reasons"])
++
++
++def test_trusted_position_math_decides_whether_an_order_only_reduces_risk():
++    clock = Clock()
++    positions = {"AAPL": 10}
++    live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock, positions=lambda: positions)
++    base = {"symbol": "AAPL", "side": "sell", "limit_price": 222.7}
++    assert live.must_be_fresh(dict(base, quantity=5))["decision"] == "allow"
++
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live.fetch = broken
++    clock.advance(120)
++    assert live.must_be_fresh(dict(base, quantity=5))["decision"] == "allow"
++    assert live.must_be_fresh(dict(base, quantity=11))["decision"] == "hold"       # would cross zero
++    assert live.must_be_fresh(dict(base, side="buy", quantity=5))["decision"] == "hold"
++    positions["AAPL"] = -10
++    assert live.must_be_fresh(dict(base, side="buy", quantity=5))["decision"] == "allow"
++    assert live.must_be_fresh(dict(base, side="sell", quantity=5))["decision"] == "hold"
++
++
++def test_missing_or_broken_trusted_positions_fail_closed_for_stale_fallback():
++    clock = Clock()
++    for positions in (lambda: {"AAPL": "10"}, lambda: {}, lambda: (_ for _ in ()).throw(ConnectionError("broker down"))):
++        live = LiveData(lambda kind, symbol: payload(222.7, at=clock()), 30, clock, positions=positions)
++        order = {"symbol": "AAPL", "side": "sell", "quantity": 1}
++        assert live.must_be_fresh(order)["decision"] == "allow"
++
++        def broken(kind, symbol):
++            raise ConnectionError("feed down")
++
++        live.fetch = broken
++        clock.advance(120)
++        r = live.must_be_fresh(order)
++        assert r["decision"] == "hold" and r["checks"]["risk_reducing"] is False
++        clock.advance(120)
++
++
++def test_explicit_dependencies_add_to_never_replace_the_price_dependency():
++    seen = []
++
++    def fetch(kind, symbol):
++        seen.append((kind, symbol))
++        if kind == "price":
++            raise ConnectionError("price feed down")
++        return payload(1.0, at=T0)
++
++    live = LiveData(fetch, 30, Clock())
++    order = {"symbol": "AAPL", "side": "buy", "quantity": 1, "limit_price": 100, "data_dependencies": ["reference"]}
++    r = live.must_be_fresh(order)
++    assert r["decision"] == "hold" and r["readings"] == {}
++    assert set(seen) == {("price", "AAPL"), ("reference", "AAPL")}
++    assert [d["key"] for d in r["checks"]["dependencies"]] == ["price:AAPL", "reference:AAPL"]
++    assert any("price feed down" in x for x in r["reasons"])
++
++
++def test_explicit_dependencies_are_all_required_when_fresh():
++    seen = []
++
++    def fetch(kind, symbol):
++        seen.append((kind, symbol))
++        return payload({"reference": 1.0, "price": 222.7}[kind], at=T0)
++
++    live = LiveData(fetch, 30, Clock())
++    order = {"symbol": "AAPL", "side": "buy", "quantity": 1, "data_dependencies": ["price", "reference"]}
++    r = live.must_be_fresh(order)
++    assert r["decision"] == "allow"
++    assert set(r["readings"]) == {"price:AAPL", "reference:AAPL"}
++    assert set(seen) == {("price", "AAPL"), ("reference", "AAPL")}
++
++
++def test_dependency_spellings_and_entry_shapes_outside_the_declared_schema_are_not_read():
++    live = LiveData(lambda kind, symbol: payload(222.7), 30, Clock())
++    assert live.must_be_fresh({"symbol": "AAPL", "data_dependencies": [{"kind": "price"}]})["decision"] == "hold"
++    assert live.must_be_fresh({"symbol": "AAPL", "data_dependencies": "reference"})["decision"] == "hold"
++    r = live.must_be_fresh({"symbol": "AAPL", "depends_on": ["reference"], "requires_data": [object()]})
++    assert r["decision"] == "allow" and set(r["readings"]) == {"price:AAPL"}
++
++
++def test_must_be_fresh_never_raises_on_a_malformed_order_or_conflicting_symbol_spellings():
++    live = LiveData(lambda kind, symbol: payload(222.7), 30, Clock())
++    assert live.must_be_fresh({})["decision"] == "hold"
++    assert live.must_be_fresh({"symbol": "AAPL", "ticker": "MSFT"})["decision"] == "hold"
++    assert live.must_be_fresh({"symbol": "AAPL", "ticker": "aapl"})["decision"] == "allow"
++    bad = live.must_be_fresh({"symbol": "AAPL", "data_dependencies": [object()]})
++    assert bad["decision"] == "hold" and bad["readings"] == {}
++
++
++def test_huge_integer_quantities_cannot_escape_the_never_raises_order_contract():
++    def broken(kind, symbol):
++        raise ConnectionError("feed down")
++
++    live = LiveData(broken, 30, Clock())
++    r = live.must_be_fresh({"symbol": "X", "side": "sell", "quantity": 10**400})
++    assert r["decision"] == "hold" and r["readings"] == {}
++
++
++def test_huge_integer_limits_are_rejected_as_values_not_implementation_errors():
++    with pytest.raises(ValueError, match="max_age_s"):
++        LiveData(lambda kind, symbol: payload(222.7), 10**400, Clock())

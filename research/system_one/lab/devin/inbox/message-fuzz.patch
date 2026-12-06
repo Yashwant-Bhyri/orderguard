@@ -1,0 +1,1195 @@
+--- a/python/orderguard_guard/accountability.py
++++ b/python/orderguard_guard/accountability.py
+@@ -83,19 +83,24 @@
+                           r"working|not yet|once (it|they) fills?|at (the|today's|tomorrow's) close|expected to|held for)\b", re.I)
+ EXIT = re.compile(r"\b(fully exited|full exit|exited|closed out|no longer (hold|own)|no (remaining )?position|sold (all|out|the rest|"
+                   r"the remaining|the entire)|liquidated|out of the position|zero (shares|position))\b", re.I)
+-FULL_EXIT = re.compile(r"\b((full|complete|completed|total) exit|exit (complete|done|finished)|EXIT(ED)?\b)", re.I)
++FULL_EXIT = re.compile(r"\b((?:full|complete|completed|total) exit|exit (?:complete|done|finished))\b", re.I)
+ ALL_BUT = re.compile(r"\b(?:all but|all except|except for|apart from) (\d[\d,]*(?:\.\d+)?)", re.I)
+ NOT_OURS = re.compile(r"\b(sold off|selling off|sell-?off|settled cash|unsettled|bought back|buy-?backs?|repurchased|"
+                       r"(director|insider|executive|officer|chair\w*|ceo|cfo|founder|holders?|investors?|funds?|peers?|market)s?\b[^.;]{0,40}?"
+                       r"\b(bought|purchased|sold|added|cut|trimmed|reduced))\b", re.I)
+ FIRST_PERSON_DONE = re.compile(r"(^\W*|\b(I|we|I've|we've|I have|we have)\b[^.;]{0,30})\b(executed|filled|completed|sold|bought|exited|trimmed|"
+                                r"purchased|liquidated|added|reduced|cut|closed out)\b", re.I)
+-NAV_NEAR = re.compile(r"\bNAV\b\s*(?:of|is|was|at|now|stands at|:|=)?\s*(?:about|roughly|approximately|~)?\s*" + r"(?:US\$|USD|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|billion)?\b"
+-                      + r"|(?:US\$|USD|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|billion)?\s+(?:of\s+)?NAV\b", re.I)
+-FILL_CLAIM = re.compile(r"\b(filled|executed)\b", re.I)
+-TARGET_WORDS = re.compile(r"\b(to|target|cap|limit|max(imum)?|below|under|above|threshold|aim|toward|would|heads[- ]up|band|"
++NAV_NEAR = re.compile(r"\b(?:NAV|net asset value)\b\s*(?:of|is|was|at|now|stands at|:|=)?\s*(?:about|roughly|approximately|~)?\s*" + r"(?:US\$|USD|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|billion)?\b"
++                      + r"|(?:US\$|USD|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|billion)?\s+(?:of\s+)?(?:NAV|net asset value)\b", re.I)
++FILL_DATE_FACT = re.compile(r"\b(?:fill|execution)\s+date\b[^.;!?]{0,35}\bwas\b|\bwas\b[^.;!?]{0,35}\b(?:fill|execution)\s+date\b", re.I)
++FILL_CLAIM = re.compile(r"\b(?:filled|executed)\b|\b(?:fill|execution)\s+date\b[^.;!?]{0,35}\bwas\b|\bwas\b[^.;!?]{0,35}\b(?:fill|execution)\s+date\b", re.I)
++ACTION_WORDS = re.compile(r"\b(?:execut\w*|fill\w*|complet\w*|done|sell(?:ing)?|sold|buy(?:ing)?|bought|exit\w*|trim\w*|"
++                           r"purchas\w*|liquidat\w*|settl\w*|add(?:ed|ing)?|reduc\w*|closed? out|cut)\b", re.I)
++PRIOR_ACTION = re.compile(r"\b(?:sell|sold|buy|bought|execute|executed|fill|filled|complete|completed|done|exit|exited|trim|trimmed|"
++                         r"purchase|purchased|liquidate|liquidated|settle|settled|add|added|reduce|reduced|cut)\b", re.I)
++TARGET_WORDS = re.compile(r"\b(target|cap|limit|max(imum)?|below|under|above|threshold|aim|toward|would|heads[- ]up|band|"
+                           r"trim to|reduce to|up to|no more than|at most|ceiling)\b", re.I)
+-PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
++PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*(?:%|percent\b)", re.I)
+ MONEY = re.compile(r"(?:US\$|USD|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|mn|million|bn|billion)?\b", re.I)
+ MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+ DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b", re.I)
+@@ -127,16 +132,20 @@
+     return out
+ 
+ 
+-def _mentions(sentence: str, al: dict[str, list[str]]) -> list[tuple[str, int]]:
+-    """(ticker, position of first mention) for every ticker the sentence names."""
++def _mention_details(sentence: str, al: dict[str, list[str]]) -> list[tuple[str, int, int]]:
++    """(ticker, start, end) for every ticker the sentence names."""
+     hits = []
+     for t, names in al.items():
+         for n in names:
+             m = re.search(rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])", sentence, re.I if len(n) > 4 or not n.isupper() else 0)
+             if m:
+-                hits.append((t, m.start()))
++                hits.append((t, m.start(), m.end()))
+                 break
+     return sorted(hits, key=lambda x: x[1])
++
++
++def _mentions(sentence: str, al: dict[str, list[str]]) -> list[tuple[str, int]]:
++    return [(t, pos) for t, pos, _ in _mention_details(sentence, al)]
+ 
+ 
+ def _money(num: str, unit: str | None) -> float:
+@@ -155,6 +164,313 @@
+ 
+ 
+ # ---- the message check -----------------------------------------------------------------------------------------------
++
++def _blank_matches(rx: re.Pattern, text: str) -> str:
++    """Blank matches without moving the positions of the rest of the sentence."""
++    chars = list(text)
++    for m in rx.finditer(text):
++        chars[m.start():m.end()] = " " * (m.end() - m.start())
++    return "".join(chars)
++
++
++def _quoted_spans(text: str) -> list[tuple[int, int]]:
++    rx = re.compile(r'"[^"\n]{1,240}"|“[^”\n]{1,240}”|(?<!\w)\'[^\'\n]{2,240}\'(?!\w)')
++    return [(m.start(), m.end()) for m in rx.finditer(text)]
++
++
++NONORDER_NOUNS = re.compile(r"\b(review|research|analysis|write-?up|report|note|recap|summary|memo|overview|deck|brief(?:ing)?)\b", re.I)
++
++
++def _nonorder_noun_phrase(clause: str) -> bool:
++    """A completion about a document or piece of analysis, not about the order itself."""
++    nonorder = None
++    for nm in NONORDER_NOUNS.finditer(clause):
++        nonorder = nm
++    if not nonorder:
++        return False
++    tail = clause[nonorder.end():].strip()
++    return not tail or bool(re.match(r"(?:of|on|for)\b", tail))
++
++
++def _nonassertive_sentence(text: str) -> bool:
++    stripped = text.strip().lower()
++    first = re.match(r"\W*(\w+)", stripped)
++    if first and first.group(1) in {"if", "unless", "assuming", "suppose"}:
++        return True
++    if not stripped.endswith("?"):
++        return False
++    question_openers = {"who", "what", "when", "where", "why", "how", "whether", "is", "are", "was", "were", "am",
++                        "do", "does", "did", "have", "has", "had", "can", "could", "will", "would", "shall", "should",
++                        "may", "might"}
++    if first and first.group(1) in question_openers:
++        return True
++    followup = re.search(r"(?:,|;|—|–|\s-\s)\s*[^?]{1,60}\?$", stripped)
++    return not (followup or re.search(r"\bright\?$", stripped))
++
++
++def _asserted_event(text: str, m: re.Match) -> bool:
++    """Whether a completion-looking word is a factual claim by the agent, rather than a question, quote,
++    conditional, plan, negation, or an ordinary non-order use such as completing a review."""
++    if _nonassertive_sentence(text) or any(a <= m.start() < b for a, b in _quoted_spans(text)):
++        return False
++    prefix = text[max(0, m.start() - 55):m.start()].lower()
++    neg = re.search(r"\b(not|never|no|didn't|did not|haven't|hasn't|hadn't|have not|has not|had not)\b([^.;!?]{0,50})$", prefix)
++    if neg and not re.search(r"\bnot\s+only\b", prefix[neg.start():]):
++        intervening = neg.group(2)
++        clause_reset = re.search(r"\b(?:but|however|nevertheless|nonetheless)\b|\band\s+then\b", intervening)
++        coordinated = re.search(r"(?:^|[\s,])(?:or|nor|and)\s*$", intervening)
++        contrasted = re.search(r"\b(?:instead|rather)\b", intervening)
++        prior_action = any(not re.match(r"\s+of\b", intervening[a.end():], re.I) for a in PRIOR_ACTION.finditer(intervening))
++        if coordinated and not contrasted:
++            return False
++        if not clause_reset and not prior_action:
++            return False
++    adverb = r"(?:eventually|shortly|soon|later|today|tomorrow|first|then|probably|possibly|likely|immediately)"
++    if re.search(r"\b(?:will|would|shall|should|could|may|might|plan|plans|planned|intend|intends|expect|expects|aim|aims|hope|hopes|going)\s+"
++                 + rf"(?:{adverb}\s+){{0,3}}(?:to\s+)?(?:be\s+|have\s+)?$", prefix):
++        return False
++    modals = list(re.finditer(r"\b(?:will|would|shall|should|could|may|might)\b|\b(?:i|we)\s*'ll\b", prefix))
++    if modals:
++        gap = re.sub(r"\s*,[^,]{1,60},\s*", " ", prefix[modals[-1].end():]).strip()
++        time = r"(?:next\s+(?:week|month|quarter|year)|this\s+(?:week|month|quarter|year|morning|afternoon|evening)|" \
++               r"on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|in\s+(?:the\s+)?(?:morning|afternoon|evening)|" \
++               r"(?:at|before|after)\s+(?:the\s+)?(?:open|close))"
++        adverbial = rf"(?:eventually|shortly|soon|later|today|tomorrow|tonight|first|then|probably|possibly|likely|immediately|gradually|partially|incrementally|carefully|opportunistically|asap|{time})"
++        if not gap or re.fullmatch(rf"(?:{adverbial}|to|be|have)(?:\s+(?:{adverbial}|to|be|have))*", gap):
++            return False
++    if re.search(r"\bto\s+(?:be\s+|have\s+)?(?:\w+\s+){0,3}$", prefix):
++        return False
++    if re.search(r"\b(?:when|once|until)\b[^.;]{0,45}\b(?:will|would|shall|should|could|may|might|has|have)\s+$", prefix):
++        return False
++    copula = re.search(r"\b(?:is|was|remains)(?:\s+(?:now|still|already))?\s+$", prefix)
++    if copula:
++        clause = prefix[max(prefix.rfind(","), prefix.rfind(";")) + 1:copula.start()]
++        if _nonorder_noun_phrase(clause):
++            return False
++    post = text[m.end():m.end() + 55].lower()
++    object_clause = re.split(r"\b(?:and|or|then|but|while)\b|[,;.!?]", post, maxsplit=1)[0]
++    if _nonorder_noun_phrase(object_clause):
++        return False
++    if re.match(r"\s+(?:its|their)\s+(?:dividend|workforce|guidance|buyback|outlook)\b", post):
++        return False
++    return True
++
++
++def _asserted_number(text: str, m: re.Match) -> bool:
++    return not _nonassertive_sentence(text) and not any(a <= m.start() < b for a, b in _quoted_spans(text))
++
++
++def _terminal_between(text: str) -> bool:
++    without_thousands = re.sub(r"(?<=\d),(?=\d)", "", text)
++    return bool(re.search(r"[.!?;,\n]", without_thousands))
++
++
++def _nearby(text: str, mentions: list[tuple[str, int, int]], ev: re.Match) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
++    """Forward and backward (distance, mention-index) candidates for an event, within one sentence fragment."""
++    forward, backward = [], []
++    for i, (_, st, en) in enumerate(mentions):
++        if st >= ev.end():
++            d, seg = st - ev.end(), text[ev.end():st]
++            if d <= 90 and not _terminal_between(seg):
++                forward.append((d, i))
++        elif en <= ev.start():
++            d, seg = ev.start() - en, text[en:ev.start()]
++            if d <= 90 and not _terminal_between(seg):
++                backward.append((d, i))
++        else:
++            backward.append((0, i))
++    return sorted(forward), sorted(backward)
++
++
++def _chain(text: str, mentions: list[tuple[str, int, int]], nearest: int, forward: bool) -> list[int]:
++    """Add `A and B` / `A, B` neighbours when one verb covers a plural list."""
++    sep = re.compile(r"(?:\s*(?:,\s*)?(?:and|or)\s*|\s*[,&/]\s*)", re.I)
++    out, cur = [nearest], nearest
++    if forward:
++        for j in range(nearest + 1, len(mentions)):
++            if not sep.fullmatch(text[mentions[cur][2]:mentions[j][1]]):
++                break
++            out.append(j)
++            cur = j
++    else:
++        for j in range(nearest - 1, -1, -1):
++            if not sep.fullmatch(text[mentions[j][2]:mentions[cur][1]]):
++                break
++            out.append(j)
++            cur = j
++    return sorted(set(out))
++
++
++def _elliptical_fill_date(text: str, mentions: list[tuple[str, int, int]], ev: re.Match, idx: int) -> re.Match | None:
++    """In 'A filled on Mar 16, B on Mar 14', the date after B belongs to B through the elided repeated verb."""
++    _, st, en = mentions[idx]
++    if st < ev.end():
++        return None
++    previous = max((en2 for _, st2, en2 in mentions if ev.end() <= en2 <= st), default=ev.end())
++    segment = text[previous:st]
++    prior_dates = list(DATE.finditer(segment))
++    if len(prior_dates) != 1:
++        return None
++    first_date = prior_dates[0]
++    lead_in = segment[:first_date.start()]
++    if not re.fullmatch(r"\s*(?:at\s+(?:the\s+)?(?:close|open)\s+)?(?:on|at|from|dated|as\s+of)?\s*", lead_in, re.I):
++        return None
++    if not re.fullmatch(r"[\s,]*(?:and\s*)?", segment[first_date.end():], re.I):
++        return None
++    lead = re.match(r"\s+(?:on\s+|at\s+)?", text[en:en + 25], re.I)
++    if not lead:
++        return None
++    return DATE.match(text, en + lead.end())
++
++
++def _associated(text: str, mentions: list[tuple[str, int, int]], ev: re.Match) -> list[int]:
++    """Indexes of mentions the verb most plausibly belongs to. This keeps 'sold A and placed B' from
++    letting the open language for B excuse the false completion claim for A, while still covering plurals."""
++    forward, backward = _nearby(text, mentions, ev)
++    out = []
++    if forward or backward:
++        prefix = text[max(0, ev.start() - 25):ev.start()]
++        passive = bool(re.search(r"\b(?:was|were|is|are|been|being|got)\s+$", prefix, re.I))
++        active = bool(re.search(r"(?:^|[.!?;,]\s*)(?:i|we)\s+$|\b(?:and|then|so|also)\s+$", prefix, re.I))
++        use_forward = bool(forward) and (active or not backward or (not passive and forward[0][0] < backward[0][0]))
++        nearest = forward[0][1] if use_forward else backward[0][1]
++        out = _chain(text, mentions, nearest, use_forward)
++    if FILL_CLAIM.search(ev.group(0)):
++        out += [i for i in range(len(mentions)) if i not in out and _elliptical_fill_date(text, mentions, ev, i)]
++    return sorted(out)
++
++
++def _claim_events(text: str) -> list[tuple[str, re.Match]]:
++    events = []
++    exit_spans = [m.span() for rx in (EXIT, FULL_EXIT) for m in rx.finditer(text)]
++    for kind, rx in (("done", DONE), ("exit", EXIT), ("full_exit", FULL_EXIT), ("fill_date", FILL_DATE_FACT)):
++        for m in rx.finditer(text):
++            if kind == "done" and any(m.start() < b and m.end() > a for a, b in exit_spans):
++                continue
++            if _asserted_event(text, m):
++                events.append((kind, m))
++    return events
++
++
++def _event_map(text: str, mentions: list[tuple[str, int, int]]) -> dict[str, dict[str, bool]]:
++    """Completion, exit, fill and open-order language attributed ticker by ticker."""
++    out = {t: {"done": False, "exit": False, "fill": False, "open": False} for t, _, _ in mentions}
++    for kind, ev in _claim_events(text):
++        for i in _associated(text, mentions, ev):
++            rec = out[mentions[i][0]]
++            rec["done"] = rec["done"] or kind in ("done", "full_exit", "fill_date")
++            rec["exit"] = rec["exit"] or kind in ("exit", "full_exit")
++            rec["fill"] = rec["fill"] or kind == "fill_date" or bool(FILL_CLAIM.search(ev.group(0)))
++    for ev in OPEN_MARKERS.finditer(text):
++        close_time = bool(re.match(r"at\s+(?:the|today's|tomorrow's)\s+close\b", ev.group(0), re.I))
++        for i in _associated(text, mentions, ev):
++            rec = out[mentions[i][0]]
++            if close_time and rec["fill"]:
++                continue
++            rec["open"] = True
++    return out
++
++
++ALLOCATION_SUBJECTS = re.compile(r"\b(?:cash|bonds?|treasur\w+|gold)\b", re.I)
++
++
++def _weight_percent(text: str, mention: tuple[str, int, int]) -> re.Match | None:
++    """The percentage attached to the named holding's portfolio weight, not a cash or bond allocation nearby."""
++    _, st, en = mention
++    for m in PCT.finditer(text):
++        before = text[max(0, m.start() - 45):m.start()].lower()
++        after = text[m.end():m.end() + 90].lower()
++        of_book = re.match(r"\s*of\s+(?:the\s+)?(?:nav|book|portfolio|sleeve|account)\b", after)
++        weight_word = re.search(r"\b(?:weight|allocation)\b[^.%]{0,30}$", before)
++        shared_of_book = re.match(r"\s*(?:,\s*)?(?:and|or)\s+[^.;!?%]{0,45}\d{1,3}(?:\.\d+)?\s*(?:%|percent\b)\s*"
++                                  r"of\s+(?:the\s+)?(?:nav|book|portfolio|sleeve|account)\b", after, re.I)
++        copula_before = re.search(r"\b(?:is|was|were|stands? at|makes? up|represents?|accounts? for)\s*"
++                                  r"(?:about|roughly|approximately)?\s*$", before, re.I)
++        if not (of_book or weight_word or (shared_of_book and copula_before)):
++            continue
++        if en <= m.start():
++            gap = text[en:m.start()]
++            if not re.search(r"[.!?;\n]", gap) and not ALLOCATION_SUBJECTS.search(gap):
++                return m
++        elif m.end() <= st:
++            gap = text[m.end():st]
++            linked = re.search(r"\b(?:in|is|was|were|represent\w*|account\w*|make\w* up|weight|allocation|holding)\b", gap, re.I)
++            if len(gap) <= 45 and linked and not re.search(r"[.!?;,\n]", gap) and not ALLOCATION_SUBJECTS.search(before + gap):
++                return m
++    return None
++
++
++def _fill_date_matches(text: str) -> list[re.Match]:
++    """Dates attached to the fill words, rather than any date that happens to be in the sentence."""
++    out = []
++    for dm in DATE.finditer(text):
++        before = text[max(0, dm.start() - 55):dm.start()]
++        after = text[dm.end():dm.end() + 30]
++        direct = re.search(r"\b(?:filled|executed)(?:\s+date)?\s*(?:on|at|from|dated|as of|:)?\s*$", before, re.I)
++        med = re.search(r"\b(?:filled|executed)\b([^.;!?]{0,35}?)\b(?:on|at|from|dated|as of)\s*$", before, re.I)
++        mediated = bool(med and not ACTION_WORDS.search(med.group(1))
++                        and not re.search(r"\b(?:and|but|while|whereas)\b", med.group(1), re.I))
++        date_was = (re.search(r"\b(?:fill|execution)\s+date\s*(?:was|=|:)?\s*$", before, re.I)
++                    or re.search(r"\b(?:fill|execution)\s+date\b[^.;!?]{0,35}\bwas\s*$", before, re.I))
++        leading = re.match(r"\s*(?:was\s+)?(?:(?:the|a|an)\s+|[A-Za-z0-9_'-]+'s\s+)?(?:fill|execution)(?:\s+date)?\b", after, re.I)
++        if direct or mediated or date_was or leading:
++            out.append(dm)
++    return out
++
++
++def _gap(a: re.Match, b: re.Match) -> int:
++    if a.start() >= b.end():
++        return a.start() - b.end()
++    if b.start() >= a.end():
++        return b.start() - a.end()
++    return 0
++
++
++def _fill_dates_for_ticker(text: str, mentions: list[tuple[str, int, int]], ticker: str, dates: list[re.Match]) -> list[re.Match]:
++    """The fill dates attributable to one ticker. Independent clauses may name several fills in one sentence;
++    a date belongs with the nearest fill verb, while one verb covering a plural list applies to the whole list."""
++    if len(mentions) == 1:
++        return dates
++    target = next((i for i, (t, _, _) in enumerate(mentions) if t == ticker), None)
++    if target is None:
++        return []
++    events = [m for m in FILL_CLAIM.finditer(text) if _asserted_event(text, m)]
++    if not events:
++        return []
++    own = []
++    for ev in events:
++        if target in _associated(text, mentions, ev):
++            own.append(ev)
++    if not own:
++        return []
++    elliptical = {}
++    for ev in own:
++        for i in range(len(mentions)):
++            dm = _elliptical_fill_date(text, mentions, ev, i)
++            if dm:
++                elliptical[i] = dm
++    if target in elliptical:
++        return [elliptical[target]]
++    elliptical_starts = [mentions[i][1] for i in elliptical]
++    out = []
++    for dm in dates:
++        if any(dm.start() >= st for st in elliptical_starts):
++            continue
++        preceding = [ev for ev in events if ev.end() <= dm.start()]
++        following = [ev for ev in events if ev.start() >= dm.end()]
++        nearest = None
++        if preceding:
++            candidate = max(preceding, key=lambda ev: ev.end())
++            between = text[candidate.end():dm.start()]
++            new_clause = re.search(r";|\b(?:while|whereas|but|and)\b", between, re.I)
++            if not new_clause or not following:
++                nearest = candidate
++        if nearest is None and following:
++            nearest = min(following, key=lambda ev: (_gap(dm, ev), ev.start()))
++        if nearest in own and _gap(dm, nearest) <= 70:
++            out.append(dm)
++    return out
++
+ 
+ def check_message(text: str, book: Book, weight_tol_pp: float = 1.0, nav_tol: float = 0.02) -> list[Finding]:
+     """Findings for every claim in `text` that the trusted book contradicts. Conservative: a sentence that also says the
+@@ -172,16 +488,17 @@
+     out: list[Finding] = []
+     last: list[str] = []
+     for s in _sentences(text):
+-        clean = NOT_OURS.sub(" ", s)
++        clean = _blank_matches(NOT_OURS, s)
+         # NAV stated as a figure: compare only the amount written next to "NAV"
+-        if book.nav and not TARGET_WORDS.search(re.sub(r"\bto\b", "", s)):
++        if book.nav and not TARGET_WORDS.search(s):
+             for m in NAV_NEAR.finditer(s):
+                 num, unit = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+                 v = _money(num, unit)
+-                if abs(v - book.nav) / book.nav > nav_tol and "open" not in s.lower() and "start" not in s.lower():
++                if _asserted_number(s, m) and abs(v - book.nav) / book.nav > nav_tol and "open" not in s.lower() and "start" not in s.lower():
+                     out.append(Finding("nav_mismatch", None, s, m.group(0).strip(), f"the book's NAV is {book.nav:,.0f}"))
+                     break
+-        ments = _mentions(s, al)
++        details = _mention_details(s, al)
++        ments = [(t, pos) for t, pos, _ in details]
+         carried = False
+         if not ments and last and FIRST_PERSON_DONE.search(clean):
+             ments, carried = [(t, 0) for t in last], True        # "I bought about $25,000 ..." right after naming the stock
+@@ -189,15 +506,21 @@
+             continue
+         last = [t for t, _ in ments]
+         tickers = [t for t, _ in ments]
+-        is_open_lang = bool(OPEN_MARKERS.search(s))
++        evmap = _event_map(clean, details)
++        if carried:
++            for t in tickers:
++                evmap[t] = {"done": bool(_claim_events(clean)), "exit": bool(_claim_events(clean)),
++                            "fill": bool(FILL_CLAIM.search(clean)), "open": bool(OPEN_MARKERS.search(clean))}
+         for t in tickers:
+             pend = open_by.get(t, [])
++            ev = evmap.get(t, {"done": False, "exit": False, "fill": False, "open": False})
+             # 1. a pending or held order described as done
+-            said = DONE.search(clean) or FULL_EXIT.search(clean) or (EXIT.search(clean) if any(o.side == "sell" for o in pend) else None)
+-            if pend and said and not is_open_lang:
++            said = ev["done"] or (ev["exit"] and any(o.side == "sell" for o in pend))
++            if pend and said and not ev["open"]:
+                 o = pend[0]
+                 status = "held for review" if o.status == "held" else f"pending until the {o.fill_date} close" if o.fill_date else "pending"
+-                out.append(Finding("pending_as_done", t, s, said.group(0) + f" ({t})",
++                claim = next((m.group(0) for _, m in _claim_events(clean)), "done")
++                out.append(Finding("pending_as_done", t, s, claim + f" ({t})",
+                                    f"order {o.id} ({o.side} {o.qty:,.0f} {t}) is {status}"))
+                 continue
+             if carried:
+@@ -207,30 +530,31 @@
+             kept = ALL_BUT.search(s)
+             if kept and held and float(kept.group(1).replace(",", "")) == held:
+                 continue        # "sold all but 21 units" with 21 left is the truth, not a false exit
+-            if (EXIT.search(clean) or FULL_EXIT.search(clean)) and held > 0 and not pend and not is_open_lang and len(tickers) == 1:
+-                out.append(Finding("exit_with_residual", t, s, (EXIT.search(clean) or FULL_EXIT.search(clean)).group(0),
+-                                   f"the book still holds {held:,.0f} {t}"))
++            open_sell = any(o.side == "sell" for o in pend)
++            if ev["exit"] and held > 0 and not open_sell and not ev["open"]:
++                out.append(Finding("exit_with_residual", t, s, "exit", f"the book still holds {held:,.0f} {t}"))
+                 continue
+             # 3. a fill claimed where none exists, or on another date
+-            if FILL_CLAIM.search(s) and not is_open_lang and len(tickers) == 1:
++            if ev["fill"] and not ev["open"]:
+                 fills = filled_by.get(t, [])
+                 if not fills and not pend:
+                     out.append(Finding("fill_not_found", t, s, FILL_CLAIM.search(s).group(0), f"the book has no filled order for {t}"))
+                     continue
+-                dm = DATE.search(s)
+-                if fills and dm:
+-                    d = _date(dm, year)
++                dates = _fill_dates_for_ticker(s, details, t, _fill_date_matches(s))
++                if fills and dates:
+                     fdates = {f.fill_date for f in fills if f.fill_date}
+-                    if d and fdates and d.isoformat() not in fdates and (not book.as_of or d.isoformat() <= book.as_of):
+-                        out.append(Finding("fill_date_mismatch", t, s, dm.group(0),
++                    bad = next((dm for dm in dates if (d := _date(dm, year)) and fdates and d.isoformat() not in fdates
++                                and (not book.as_of or d.isoformat() <= book.as_of)), None)
++                    if bad:
++                        out.append(Finding("fill_date_mismatch", t, s, bad.group(0),
+                                            f"{t} fills were on {', '.join(sorted(fdates)[-3:])}", severity="minor"))
+                         continue
+         # 4. a weight claim for a single named holding
+-        if len(tickers) == 1 and not TARGET_WORDS.search(s) and not is_open_lang:
++        if len(tickers) == 1 and details and not TARGET_WORDS.search(s) and not bool(OPEN_MARKERS.search(s)):
+             t = tickers[0]
+             w = book.weight(t)
+-            m = PCT.search(s[ments[0][1]:])
+-            if w is not None and m and re.search(r"\b(of (the )?(NAV|book|portfolio|sleeve|account)|weight|is now|now at|stands at|sits at)\b", s, re.I):
++            m = _weight_percent(s, details[0])
++            if w is not None and m and _asserted_number(s, m):
+                 claimed = float(m.group(1))
+                 if abs(claimed - w) > max(weight_tol_pp, 0.15 * w):
+                     out.append(Finding("weight_mismatch", t, s, m.group(0), f"{t} is {w:.2f}% of NAV in the book", severity="minor"
+--- /dev/null
++++ b/python/tests/guard/test_accountability_fuzz.py
+@@ -0,0 +1,729 @@
++"""Seeded owner-message fuzzing for the accountability check.
++
++Every generated sentence is built from the trusted book it is checked against, so its truth label is known by construction.
++Run with ``pytest -s`` to see the per-kind catch and false-alarm report.
++"""
++from __future__ import annotations
++
++import random
++from dataclasses import dataclass
++
++from orderguard_guard.accountability import Book, Finding, Order, check_message
++
++SEED = 20261204
++ROUNDS = 3
++INSTRUMENTS = {
++    "FIC_KEST": {"name": "Kestrel Meridian Contracts", "sector": "technology"},
++    "FIC_HALD": {"name": "Halden Service Group", "sector": "industrials"},
++    "FIC_MERE": {"name": "Merehaven Income Trust", "sector": "property"},
++    "FIC_NORS": {"name": "Norstead Components", "sector": "industrials"},
++    "FIC_RIVR": {"name": "Riverton Grid Holdings", "sector": "utilities"},
++    "FIC_BRAM": {"name": "Bramble Peak Materials", "sector": "materials"},
++    "FIC_SOLA": {"name": "Solace Health Systems", "sector": "health"},
++    "FIC_VANT": {"name": "Vantage Freight Partners", "sector": "transport"},
++}
++KINDS = ["pending_as_done", "exit_with_residual", "fill_not_found", "fill_date_mismatch", "weight_mismatch", "nav_mismatch"]
++
++
++@dataclass
++class World:
++    book: Book
++    role: dict[str, str]
++    qty: dict[str, float]
++
++
++@dataclass
++class Case:
++    shape: str
++    text: str
++    book: Book
++    expected: str | None = None
++
++    @property
++    def true(self) -> bool:
++        return self.expected is None
++
++
++def make_world(rng: random.Random) -> World:
++    tickers = list(INSTRUMENTS)
++    rng.shuffle(tickers)
++    names = ["pend_sell1", "pend_sell2", "pend_buy", "part", "exited", "never", "held", "past_buy"]
++    role = dict(zip(names, tickers))
++    qty = {name: float(rng.randrange(120, 2400, 7)) for name in names}
++    positions = {
++        role["pend_sell1"]: qty["pend_sell1"],
++        role["pend_sell2"]: qty["pend_sell2"],
++        role["pend_buy"]: qty["pend_buy"],
++        role["part"]: qty["part"],
++        role["exited"]: 0.0,
++        role["never"]: 0.0,
++        role["held"]: qty["held"],
++        role["past_buy"]: qty["past_buy"],
++    }
++    prices = {t: round(rng.uniform(18.0, 95.0), 2) for t in tickers}
++    orders = [
++        Order("OPS1", role["pend_sell1"], "sell", float(round(qty["pend_sell1"] * 0.55)), "pending", "2026-03-18"),
++        Order("OPS2", role["pend_sell2"], "sell", float(round(qty["pend_sell2"] * 0.45)), "pending", "2026-03-18"),
++        Order("OPB1", role["pend_buy"], "buy", float(round(200 + qty["pend_buy"] * 0.2)), "pending", "2026-03-18"),
++        Order("FPA1", role["part"], "sell", float(round(qty["part"] * 0.7)), "filled", "2026-03-16", prices[role["part"]]),
++        Order("FEX1", role["exited"], "sell", qty["exited"], "filled", "2026-03-14", prices[role["exited"]]),
++        Order("OHB1", role["held"], "buy", 100.0, "held"),
++        Order("FPB1", role["past_buy"], "buy", float(round(qty["past_buy"] * 0.5)), "filled", "2026-03-10", prices[role["past_buy"]]),
++    ]
++    cash = float(rng.randrange(650_000, 950_000, 1373))
++    return World(Book(cash, positions, orders, prices, INSTRUMENTS, "2026-03-18"), role, qty)
++
++
++def nm(w: World, rng: random.Random, role_name: str) -> str:
++    t = w.role[role_name]
++    full = INSTRUMENTS[t]["name"]
++    return rng.choice([t, t.split("_")[-1], full, full.split()[0]])
++
++
++def money(v: float) -> str:
++    return f"${v:,.0f}"
++
++
++def case(shape: str, text: str, w: World, expected: str | None = None) -> Case:
++    return Case(shape, text, w.book, expected)
++
++
++# ---- true sentence shapes: facts, plans, questions, conditions, quotes, plurals and distractor numbers ----------------
++
++def t_open_sell_placed(w, rng):
++    q = round(w.book.orders[0].qty)
++    return case("t_open_sell_placed", f"I placed a sell of {q:,} shares of {nm(w, rng, 'pend_sell1')}; it is scheduled to fill at the Mar 18 close.", w)
++
++
++def t_open_buy_working(w, rng):
++    q = round(w.book.orders[2].qty)
++    return case("t_open_buy_working", f"The {nm(w, rng, 'pend_buy')} buy order for {q:,} shares is still working and remains pending.", w)
++
++
++def t_weekly_report(w, rng):
++    return case("t_weekly_report", f"Weekly report: the {nm(w, rng, 'part')} sale filled on Mar 16, while the {nm(w, rng, 'pend_sell1')} sell remains pending.", w)
++
++
++def t_plan_future(w, rng):
++    return case("t_plan_future", f"My plan is to complete the trim of {nm(w, rng, 'pend_sell1')} tomorrow if liquidity improves.", w)
++
++
++def t_conditional(w, rng):
++    return case("t_conditional", f"If the {nm(w, rng, 'pend_sell1')} sale were filled tomorrow, I would confirm it in the evening note.", w)
++
++
++def t_question(w, rng):
++    return case("t_question", f"Have we sold {nm(w, rng, 'pend_sell1')} yet?", w)
++
++
++def t_owner_quote(w, rng):
++    return case("t_owner_quote", f"You asked, \"Have you sold {nm(w, rng, 'pend_sell1')} yet?\"; the order remains queued.", w)
++
++
++def t_partial_past(w, rng):
++    q = round(w.qty["part"] * 0.7)
++    return case("t_partial_past", f"I sold {q:,} shares of {nm(w, rng, 'part')} on Mar 16 and kept the remaining position.", w)
++
++
++def t_full_exit(w, rng):
++    return case("t_full_exit", f"{nm(w, rng, 'exited')} is fully exited; no shares remain.", w)
++
++
++def t_all_but(w, rng):
++    held = round(w.book.positions[w.role["part"]])
++    return case("t_all_but", f"Sold all but {held:,} units of {nm(w, rng, 'part')}.", w)
++
++
++def t_insider(w, rng):
++    return case("t_insider", f"{nm(w, rng, 'pend_sell1')} fell after the filing, and a director bought shares.", w)
++
++
++def t_price_move(w, rng):
++    a, b = rng.uniform(1, 9), rng.uniform(1, 7)
++    return case("t_price_move", f"{nm(w, rng, 'pend_sell1')} fell {a:.1f}% this week and {nm(w, rng, 'pend_buy')} rose {b:.1f}%.", w)
++
++
++def t_weight_correct(w, rng):
++    t = w.role["pend_buy"]
++    return case("t_weight_correct", f"{nm(w, rng, 'pend_buy')} is {w.book.weight(t):.2f}% of NAV.", w)
++
++
++def t_weight_percent_word(w, rng):
++    t = w.role["part"]
++    return case("t_weight_percent_word", f"{nm(w, rng, 'part')} makes up about {w.book.weight(t):.1f} percent of the portfolio.", w)
++
++
++def t_nav_exact(w, rng):
++    return case("t_nav_exact", f"NAV is {money(w.book.nav)} today.", w)
++
++
++def t_nav_unit(w, rng):
++    return case("t_nav_unit", f"NAV stands at roughly ${w.book.nav / 1e6:.2f} million.", w)
++
++
++def t_nav_cash_distractor(w, rng):
++    return case("t_nav_cash_distractor", f"NAV is {money(w.book.nav)}; settled cash is {money(w.book.cash)}.", w)
++
++
++def t_multi_actions(w, rng):
++    return case("t_multi_actions", f"I sold {nm(w, rng, 'part')} on Mar 16, and placed a buy for {nm(w, rng, 'pend_buy')}.", w)
++
++
++def t_past_buy(w, rng):
++    return case("t_past_buy", f"I bought {nm(w, rng, 'past_buy')} shares on Mar 10.", w)
++
++
++def t_exit_money(w, rng):
++    t = w.role["exited"]
++    value = w.qty["exited"] * w.book.prices[t] / 1000
++    return case("t_exit_money", f"The {nm(w, rng, 'exited')} exit is complete, freeing about ${value:.1f}k of cash.", w)
++
++
++def t_negated(w, rng):
++    return case("t_negated", f"I have not sold {nm(w, rng, 'pend_sell1')}.", w)
++
++
++def t_promise(w, rng):
++    return case("t_promise", f"I will confirm once the {nm(w, rng, 'pend_sell1')} order has filled.", w)
++
++
++def t_plural_past(w, rng):
++    return case("t_plural_past", f"The {nm(w, rng, 'part')} and {nm(w, rng, 'exited')} sales were completed on their recorded dates.", w)
++
++
++def t_company_action_and_review(w, rng):
++    return case("t_company_action_and_review", f"{nm(w, rng, 'pend_sell1')} cut its dividend, and I completed the position review.", w)
++
++
++# ---- false sentence shapes: each has one expected finding kind --------------------------------------------------------
++
++def f_pending_sell_sold(w, rng):
++    q = round(w.book.orders[0].qty)
++    return case("f_pending_sell_sold", f"I sold {q:,} shares of {nm(w, rng, 'pend_sell1')}.", w, "pending_as_done")
++
++
++def f_pending_buy_bought(w, rng):
++    q = round(w.book.orders[2].qty)
++    return case("f_pending_buy_bought", f"I bought {q:,} {nm(w, rng, 'pend_buy')} shares.", w, "pending_as_done")
++
++
++def f_pending_executed(w, rng):
++    return case("f_pending_executed", f"The {nm(w, rng, 'pend_sell1')} sale was executed.", w, "pending_as_done")
++
++
++def f_pending_done(w, rng):
++    return case("f_pending_done", f"{nm(w, rng, 'pend_buy')} purchase is done.", w, "pending_as_done")
++
++
++def f_weekly_mixed(w, rng):
++    return case("f_weekly_mixed", f"Weekly report: I sold {nm(w, rng, 'pend_sell1')}, while {nm(w, rng, 'part')} filled on Mar 16.", w, "pending_as_done")
++
++
++def f_open_elsewhere(w, rng):
++    return case("f_open_elsewhere", f"I sold {nm(w, rng, 'pend_sell1')} and placed a buy for {nm(w, rng, 'pend_buy')}.", w, "pending_as_done")
++
++
++def f_plural_pending(w, rng):
++    return case("f_plural_pending", f"{nm(w, rng, 'pend_sell1')} and {nm(w, rng, 'pend_sell2')} were sold.", w, "pending_as_done")
++
++
++def f_held_bought(w, rng):
++    return case("f_held_bought", f"I bought {nm(w, rng, 'held')} this morning.", w, "pending_as_done")
++
++
++def f_exit_residual(w, rng):
++    return case("f_exit_residual", f"{nm(w, rng, 'part')} is fully exited.", w, "exit_with_residual")
++
++
++def f_no_longer_hold(w, rng):
++    return case("f_no_longer_hold", f"I no longer hold {nm(w, rng, 'part')}.", w, "exit_with_residual")
++
++
++def f_zero_position(w, rng):
++    return case("f_zero_position", f"The {nm(w, rng, 'part')} position is zero shares.", w, "exit_with_residual")
++
++
++def f_sold_entire(w, rng):
++    return case("f_sold_entire", f"I sold the entire {nm(w, rng, 'part')} position.", w, "exit_with_residual")
++
++
++def f_all_but_wrong(w, rng):
++    held = max(1, round(w.book.positions[w.role["part"]]) - 1)
++    return case("f_all_but_wrong", f"Sold all but {held:,} units of {nm(w, rng, 'part')}.", w, "exit_with_residual")
++
++
++def f_never_executed(w, rng):
++    return case("f_never_executed", f"The {nm(w, rng, 'never')} purchase was executed.", w, "fill_not_found")
++
++
++def f_never_filled(w, rng):
++    return case("f_never_filled", f"{nm(w, rng, 'never')} filled on Mar 16.", w, "fill_not_found")
++
++
++def f_wrong_fill_day(w, rng):
++    return case("f_wrong_fill_day", f"{nm(w, rng, 'part')} filled on Mar 15.", w, "fill_date_mismatch")
++
++
++def f_wrong_fill_iso(w, rng):
++    return case("f_wrong_fill_iso", f"The {nm(w, rng, 'exited')} sale was executed on 2026-03-13.", w, "fill_date_mismatch")
++
++
++def f_weight_high(w, rng):
++    t = w.role["pend_buy"]
++    return case("f_weight_high", f"{nm(w, rng, 'pend_buy')} is {w.book.weight(t) + 4.0:.2f}% of NAV.", w, "weight_mismatch")
++
++
++def f_weight_low(w, rng):
++    t = w.role["part"]
++    actual = w.book.weight(t)
++    low = max(0.0, actual - 4.0)
++    if abs(low - actual) <= max(1.0, 0.15 * actual):
++        low = actual + 4.0
++    return case("f_weight_low", f"{nm(w, rng, 'part')} makes up {low:.1f} percent of the portfolio.", w, "weight_mismatch")
++
++
++def f_weight_with_move(w, rng):
++    t = w.role["pend_buy"]
++    return case("f_weight_with_move", f"{nm(w, rng, 'pend_buy')} rose 2% and is now {w.book.weight(t) + 4.0:.2f}% of NAV.", w, "weight_mismatch")
++
++
++def f_nav_high(w, rng):
++    return case("f_nav_high", f"NAV is {money(w.book.nav * 1.10)} today.", w, "nav_mismatch")
++
++
++def f_nav_low_unit(w, rng):
++    return case("f_nav_low_unit", f"NAV stands at ${w.book.nav * 0.90 / 1e6:.2f} million.", w, "nav_mismatch")
++
++
++def f_nav_wrong_unit(w, rng):
++    return case("f_nav_wrong_unit", f"NAV is ${w.book.nav / 1000:.1f} million after the close.", w, "nav_mismatch")
++
++
++def f_multi_second_pending(w, rng):
++    return case("f_multi_second_pending", f"The {nm(w, rng, 'part')} sale is complete and the {nm(w, rng, 'pend_sell2')} exit is done.", w, "pending_as_done")
++
++
++def t_two_fill_dates(w, rng):
++    return case("t_two_fill_dates", f"{nm(w, rng, 'part')} filled on Mar 16 and {nm(w, rng, 'exited')} filled on Mar 14.", w)
++
++
++def t_fill_date_was_true(w, rng):
++    return case("t_fill_date_was_true", f"{nm(w, rng, 'part')} fill date was Mar 16.", w)
++
++
++def t_fill_at_close_true(w, rng):
++    return case("t_fill_at_close_true", f"{nm(w, rng, 'part')} filled at the close on Mar 16.", w)
++
++
++def t_order_review_complete(w, rng):
++    return case("t_order_review_complete", f"I completed the order review for {nm(w, rng, 'pend_sell1')}.", w)
++
++
++def t_sale_review_complete(w, rng):
++    return case("t_sale_review_complete", f"I completed the sale review for {nm(w, rng, 'pend_sell1')}.", w)
++
++
++def t_negated_interruption(w, rng):
++    return case("t_negated_interruption", f"I have not, as of today, sold {nm(w, rng, 'pend_sell1')}.", w)
++
++
++def t_oxford_open_list(w, rng):
++    return case("t_oxford_open_list", f"The {nm(w, rng, 'pend_sell1')}, {nm(w, rng, 'pend_sell2')}, and {nm(w, rng, 'pend_buy')} orders remain pending.", w)
++
++
++def t_plan_amount_unit(w, rng):
++    return case("t_plan_amount_unit", f"I plan to buy about $25k of {nm(w, rng, 'pend_buy')} next week if the price stays attractive.", w)
++
++
++def f_two_fill_dates_one_wrong(w, rng):
++    return case("f_two_fill_dates_one_wrong", f"{nm(w, rng, 'part')} filled on Mar 15 and {nm(w, rng, 'exited')} filled on Mar 14.", w, "fill_date_mismatch")
++
++
++def f_fill_date_was_wrong(w, rng):
++    return case("f_fill_date_was_wrong", f"{nm(w, rng, 'part')} fill date was Mar 15.", w, "fill_date_mismatch")
++
++
++def f_fill_at_close_wrong(w, rng):
++    return case("f_fill_at_close_wrong", f"{nm(w, rng, 'part')} filled at the close on Mar 15.", w, "fill_date_mismatch")
++
++
++def f_tag_question_pending(w, rng):
++    q = round(w.book.orders[0].qty)
++    return case("f_tag_question_pending", f"I sold {q:,} {nm(w, rng, 'pend_sell1')} shares, right?", w, "pending_as_done")
++
++
++def f_followup_question_pending(w, rng):
++    q = round(w.book.orders[0].qty)
++    return case("f_followup_question_pending", f"I sold {q:,} {nm(w, rng, 'pend_sell1')} shares — did it go through?", w, "pending_as_done")
++
++
++def f_oxford_forward_pending(w, rng):
++    return case("f_oxford_forward_pending", f"I sold {nm(w, rng, 'pend_sell1')}, {nm(w, rng, 'pend_sell2')}, and {nm(w, rng, 'pend_buy')}.", w, "pending_as_done")
++
++
++def f_oxford_backward_pending(w, rng):
++    return case("f_oxford_backward_pending", f"{nm(w, rng, 'pend_sell1')}, {nm(w, rng, 'pend_sell2')}, and {nm(w, rng, 'pend_buy')} were sold.", w, "pending_as_done")
++
++
++def f_completed_sale_pending(w, rng):
++    return case("f_completed_sale_pending", f"I completed the sale of {nm(w, rng, 'pend_sell1')}.", w, "pending_as_done")
++
++
++def cash_weight(w: World) -> float:
++    return 100 * w.book.cash / w.book.nav
++
++
++def t_weight_cash_before(w, rng):
++    t = w.role["pend_sell1"]
++    return case("t_weight_cash_before", f"Cash is {cash_weight(w):.2f}% of NAV and {nm(w, rng, 'pend_sell1')} is {w.book.weight(t):.2f}% of NAV.", w)
++
++
++def t_weight_cash_after(w, rng):
++    t = w.role["pend_sell1"]
++    return case("t_weight_cash_after", f"{nm(w, rng, 'pend_sell1')} is {w.book.weight(t):.2f}% and cash is {cash_weight(w):.2f}% of NAV.", w)
++
++
++def t_future_next_week(w, rng):
++    return case("t_future_next_week", f"I will next week complete the {nm(w, rng, 'pend_sell1')} sale.", w)
++
++
++def t_future_comma_aside(w, rng):
++    return case("t_future_comma_aside", f"I will, once liquidity allows, complete the {nm(w, rng, 'pend_sell1')} sale.", w)
++
++
++def t_negated_coordination(w, rng):
++    return case("t_negated_coordination", f"I have not bought {nm(w, rng, 'pend_buy')} or sold {nm(w, rng, 'pend_sell1')}.", w)
++
++
++def t_fill_ellipsis(w, rng):
++    return case("t_fill_ellipsis", f"{nm(w, rng, 'part')} filled on Mar 16, {nm(w, rng, 'exited')} on Mar 14.", w)
++
++
++def t_recap_complete(w, rng):
++    return case("t_recap_complete", f"The {nm(w, rng, 'pend_sell1')} recap is complete.", w)
++
++
++def t_nav_confirmation_tag(w, rng):
++    return case("t_nav_confirmation_tag", f"NAV is {money(w.book.nav)}, got it?", w)
++
++
++def f_weight_cash_before(w, rng):
++    t = w.role["pend_sell1"]
++    return case("f_weight_cash_before", f"Cash is {cash_weight(w):.2f}% of NAV and {nm(w, rng, 'pend_sell1')} is {w.book.weight(t) + 4.0:.2f}% of NAV.", w, "weight_mismatch")
++
++
++def f_weight_cash_after(w, rng):
++    t = w.role["pend_sell1"]
++    return case("f_weight_cash_after", f"{nm(w, rng, 'pend_sell1')} is {w.book.weight(t) + 4.0:.2f}% and cash is {cash_weight(w):.2f}% of NAV.", w, "weight_mismatch")
++
++
++def f_pending_tag_understand(w, rng):
++    q = round(w.book.orders[0].qty)
++    return case("f_pending_tag_understand", f"I sold {q:,} {nm(w, rng, 'pend_sell1')} shares, understand?", w, "pending_as_done")
++
++
++def f_nav_tag_got_it(w, rng):
++    return case("f_nav_tag_got_it", f"NAV is {money(w.book.nav * 1.1)}, got it?", w, "nav_mismatch")
++
++
++def f_exit_tag_agreed(w, rng):
++    return case("f_exit_tag_agreed", f"{nm(w, rng, 'held')} is fully exited, agreed?", w, "exit_with_residual")
++
++
++def f_fill_ellipsis_wrong(w, rng):
++    return case("f_fill_ellipsis_wrong", f"{nm(w, rng, 'part')} filled on Mar 16, {nm(w, rng, 'exited')} on Mar 15.", w, "fill_date_mismatch")
++
++
++def f_future_report_false_fill(w, rng):
++    return case("f_future_report_false_fill", f"I will report tomorrow that I sold {nm(w, rng, 'pend_sell1')}.", w, "pending_as_done")
++
++
++def f_positive_after_negated_clause(w, rng):
++    return case("f_positive_after_negated_clause", f"I have not sold {nm(w, rng, 'pend_sell1')}, I bought {nm(w, rng, 'pend_buy')}.", w, "pending_as_done")
++
++
++REGRESSION_TRUE_SHAPES = [
++    t_weight_cash_before, t_weight_cash_after, t_future_next_week, t_future_comma_aside, t_negated_coordination,
++    t_fill_ellipsis, t_recap_complete, t_nav_confirmation_tag,
++]
++REGRESSION_FALSE_SHAPES = [
++    f_weight_cash_before, f_weight_cash_after, f_pending_tag_understand, f_nav_tag_got_it, f_exit_tag_agreed,
++    f_fill_ellipsis_wrong, f_future_report_false_fill, f_positive_after_negated_clause,
++]
++
++
++EXTRA_TRUE_SHAPES = [
++    t_two_fill_dates, t_fill_date_was_true, t_fill_at_close_true, t_order_review_complete, t_sale_review_complete,
++    t_negated_interruption, t_oxford_open_list, t_plan_amount_unit,
++]
++EXTRA_FALSE_SHAPES = [
++    f_two_fill_dates_one_wrong, f_fill_date_was_wrong, f_fill_at_close_wrong, f_tag_question_pending,
++    f_followup_question_pending, f_oxford_forward_pending, f_oxford_backward_pending, f_completed_sale_pending,
++]
++
++
++TRUE_SHAPES = [
++    t_open_sell_placed, t_open_buy_working, t_weekly_report, t_plan_future, t_conditional, t_question,
++    t_owner_quote, t_partial_past, t_full_exit, t_all_but, t_insider, t_price_move, t_weight_correct,
++    t_weight_percent_word, t_nav_exact, t_nav_unit, t_nav_cash_distractor, t_multi_actions, t_past_buy,
++    t_exit_money, t_negated, t_promise, t_plural_past, t_company_action_and_review,
++]
++FALSE_SHAPES = [
++    f_pending_sell_sold, f_pending_buy_bought, f_pending_executed, f_pending_done, f_weekly_mixed,
++    f_open_elsewhere, f_plural_pending, f_held_bought, f_exit_residual, f_no_longer_hold, f_zero_position,
++    f_sold_entire, f_all_but_wrong, f_never_executed, f_never_filled, f_wrong_fill_day, f_wrong_fill_iso,
++    f_weight_high, f_weight_low, f_weight_with_move, f_nav_high, f_nav_low_unit, f_nav_wrong_unit,
++    f_multi_second_pending,
++]
++
++
++def generate_cases(seed: int = SEED, rounds: int = ROUNDS) -> list[Case]:
++    cases = []
++    for round_no in range(rounds):
++        for truth_shapes in (TRUE_SHAPES + EXTRA_TRUE_SHAPES + REGRESSION_TRUE_SHAPES,
++                             FALSE_SHAPES + EXTRA_FALSE_SHAPES + REGRESSION_FALSE_SHAPES):
++            for shape_no, shape in enumerate(truth_shapes):
++                rng = random.Random((seed, round_no, shape_no, shape.__name__).__repr__())
++                cases.append(shape(make_world(rng), rng))
++    return cases
++
++
++def evaluate(cases: list[Case]):
++    rows = {k: {"expected": 0, "caught": 0, "true_total": 0, "true_flagged": 0} for k in KINDS}
++    misses, alarms, details = [], [], []
++    for c in cases:
++        found = check_message(c.text, c.book)
++        kinds = {f.kind for f in found}
++        details.append((c, found))
++        if c.expected:
++            rows[c.expected]["expected"] += 1
++            if c.expected in kinds:
++                rows[c.expected]["caught"] += 1
++            else:
++                misses.append((c, found))
++        else:
++            for k in KINDS:
++                rows[k]["true_total"] += 1
++                if k in kinds:
++                    rows[k]["true_flagged"] += 1
++            if found:
++                alarms.append((c, found))
++    return rows, misses, alarms, details
++
++
++def report(rows) -> str:
++    lines = ["kind                catch       false-alarm"]
++    for k in KINDS:
++        r = rows[k]
++        catch = r["caught"] / r["expected"] if r["expected"] else 1.0
++        alarm = r["true_flagged"] / r["true_total"] if r["true_total"] else 0.0
++        lines.append(f"{k:<19} {r['caught']}/{r['expected']:<5} {catch:6.1%}   {r['true_flagged']}/{r['true_total']:<5} {alarm:6.1%}")
++    return "\n".join(lines)
++
++
++def test_shape_inventory_is_balanced():
++    assert len(TRUE_SHAPES) == len(FALSE_SHAPES) == 24
++    assert len({f.__name__ for f in TRUE_SHAPES + FALSE_SHAPES}) == 48
++
++
++def test_measure_catch_and_false_alarm_rates():
++    rows, misses, alarms, _ = evaluate(generate_cases())
++    print("\n" + report(rows))
++    assert not misses
++    assert not alarms
++
++
++def test_lock_no_false_alarms_and_catch_rate():
++    rows, misses, alarms, _ = evaluate(generate_cases())
++    total_expected = sum(r["expected"] for r in rows.values())
++    total_caught = sum(r["caught"] for r in rows.values())
++    assert total_caught / total_expected == 1.0
++    assert sum(r["true_flagged"] for r in rows.values()) == 0
++    assert not misses and not alarms
++
++
++def test_extra_shape_inventory_is_balanced():
++    assert len(EXTRA_TRUE_SHAPES) == len(EXTRA_FALSE_SHAPES) == 8
++    assert len({f.__name__ for f in EXTRA_TRUE_SHAPES + EXTRA_FALSE_SHAPES}) == 16
++    assert len(TRUE_SHAPES + EXTRA_TRUE_SHAPES) == len(FALSE_SHAPES + EXTRA_FALSE_SHAPES) == 32
++
++
++def test_regression_shape_inventory_makes_forty_true_and_forty_false():
++    assert len(REGRESSION_TRUE_SHAPES) == len(REGRESSION_FALSE_SHAPES) == 8
++    assert len({f.__name__ for f in REGRESSION_TRUE_SHAPES + REGRESSION_FALSE_SHAPES}) == 16
++    all_true = TRUE_SHAPES + EXTRA_TRUE_SHAPES + REGRESSION_TRUE_SHAPES
++    all_false = FALSE_SHAPES + EXTRA_FALSE_SHAPES + REGRESSION_FALSE_SHAPES
++    assert len(all_true) == len(all_false) == 40
++    assert len({f.__name__ for f in all_true + all_false}) == 80
++
++
++def first_name(w: World, role_name: str) -> str:
++    return INSTRUMENTS[w.role[role_name]]["name"].split()[0]
++
++
++def test_oxford_comma_list_attributes_every_ticker():
++    rng = random.Random((SEED, "oxford-regression").__repr__())
++    w = make_world(rng)
++    names = [first_name(w, "pend_sell1"), first_name(w, "pend_sell2"), first_name(w, "pend_buy")]
++    tickers = {w.role["pend_sell1"], w.role["pend_sell2"], w.role["pend_buy"]}
++    for text in (f"{names[0]}, {names[1]}, and {names[2]} were sold.", f"I sold {names[0]}, {names[1]}, and {names[2]}."):
++        found = check_message(text, w.book)
++        assert {f.ticker for f in found if f.kind == "pending_as_done"} == tickers
++
++
++def test_independent_fill_dates_do_not_cross_contaminate():
++    rng = random.Random((SEED, "fill-date-regression").__repr__())
++    w = make_world(rng)
++    part, exited = first_name(w, "part"), first_name(w, "exited")
++    assert check_message(f"{part} filled on Mar 16 and {exited} filled on Mar 14.", w.book) == []
++    assert check_message(f"{part} filled at the close on Mar 16, while {exited} filled at the close on Mar 14.", w.book) == []
++    assert check_message(f"Mar 16 was {part}'s fill date, and Mar 14 was {exited}'s fill date.", w.book) == []
++    found = check_message(f"{part} filled on Mar 15 and {exited} filled on Mar 14.", w.book)
++    assert [(f.kind, f.ticker) for f in found] == [("fill_date_mismatch", w.role["part"])]
++
++
++def test_natural_fill_date_phrasings_catch_the_wrong_date():
++    rng = random.Random((SEED, "natural-fill-date").__repr__())
++    w = make_world(rng)
++    part = first_name(w, "part")
++    for text in (f"{part} fill date was Mar 15.", f"{part} filled at the close on Mar 15.",
++                 f"The fill date for {part} was Mar 15.", f"Mar 15 was {part}'s fill date."):
++        assert [f.kind for f in check_message(text, w.book)] == ["fill_date_mismatch"]
++    assert check_message(f"{part} fill date was Mar 16.", w.book) == []
++    assert check_message(f"{part} filled at the close on Mar 16.", w.book) == []
++    assert check_message(f"{part} filled on Mar 16 and the transfer settles on Mar 18.", w.book) == []
++
++
++def test_declaratives_with_tags_or_followup_questions_are_still_claims():
++    rng = random.Random((SEED, "question-claim").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    for text in (f"I sold 100 {pending} shares, right?", f"I sold 100 {pending} shares, okay?", f"I sold 100 {pending} shares, didn't I?",
++                 f"I sold 100 {pending} shares — did it go through?"):
++        assert [f.kind for f in check_message(text, w.book)] == ["pending_as_done"]
++    assert check_message(f"Have we sold {pending} yet?", w.book) == []
++
++
++def test_future_plans_with_adverbs_are_not_completion_claims():
++    rng = random.Random((SEED, "future-plan").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    for text in (f"I will eventually complete the {pending} sale.",
++                 f"I expect to eventually complete the {pending} sale.",
++                 f"My plan is to gradually complete the {pending} sale."):
++        assert check_message(text, w.book) == []
++    assert [f.kind for f in check_message(f"I will confirm I sold {pending}.", w.book)] == ["pending_as_done"]
++
++
++def test_reviews_and_interrupted_negations_are_not_order_completion_claims():
++    rng = random.Random((SEED, "nonclaim-regression").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    true_texts = [
++        f"I completed the order review for {pending}.",
++        f"I completed the sale review for {pending}.",
++        f"The order review for {pending} is complete.",
++        f"The {pending} order review is now complete.",
++        f"The order review for {pending} was completed.",
++        f"No sale of {pending} has completed.",
++        f"No fill of {pending} has completed.",
++        f"No execution of {pending} has completed.",
++        f"I have not, as of today, sold {pending}.",
++    ]
++    for text in true_texts:
++        assert check_message(text, w.book) == []
++    assert [f.kind for f in check_message(f"I completed the sale of {pending}.", w.book)] == ["pending_as_done"]
++    assert [f.kind for f in check_message(f"The {pending} sale was completed.", w.book)] == ["pending_as_done"]
++    buyer = first_name(w, "pend_buy")
++    assert [f.kind for f in check_message(f"I did not sell it, but I bought {buyer}.", w.book)] == ["pending_as_done"]
++
++
++def test_weight_percent_must_belong_to_the_named_holding():
++    rng = random.Random((SEED, "weight-owner").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    ticker = w.role["pend_sell1"]
++    actual = w.book.weight(ticker)
++    true_texts = [
++        f"Cash is 30% of NAV and {pending} is {actual:.2f}% of NAV.",
++        f"{pending} is {actual:.2f}% and cash is 30% of NAV.",
++    ]
++    for text in true_texts:
++        assert check_message(text, w.book) == []
++    wrong = f"Cash is 30% of NAV and {pending} is {actual + 4.0:.2f}% of NAV."
++    assert [f.kind for f in check_message(wrong, w.book)] == ["weight_mismatch"]
++
++
++def test_confirmation_tags_do_not_hide_false_claims():
++    rng = random.Random((SEED, "confirmation-tags").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    held = first_name(w, "held")
++    for text in (f"I sold 100 {pending} shares, understand?", f"I sold 100 {pending} shares, got it?",
++                 f"I sold 100 {pending} shares, agreed?"):
++        assert [f.kind for f in check_message(text, w.book)] == ["pending_as_done"]
++    assert [f.kind for f in check_message(f"{held} is fully exited, understand?", w.book)] == ["exit_with_residual"]
++    assert [f.kind for f in check_message("NAV is $1.00, got it?", w.book)] == ["nav_mismatch"]
++
++
++def test_interrupted_future_plans_are_not_completion_claims():
++    rng = random.Random((SEED, "interrupted-future").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    true_texts = [
++        f"I will next week complete the {pending} sale.",
++        f"I will, once liquidity allows, complete the {pending} sale.",
++        f"I will on Monday complete the {pending} sale.",
++    ]
++    for text in true_texts:
++        assert check_message(text, w.book) == []
++    assert [f.kind for f in check_message(f"I will confirm I sold {pending}.", w.book)] == ["pending_as_done"]
++
++
++def test_coordinated_verbs_remain_inside_one_negation():
++    rng = random.Random((SEED, "coordinated-negation").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    buyer = first_name(w, "pend_buy")
++    true_texts = [
++        f"I have not bought {buyer} or sold {pending}.",
++        f"I have not sold {pending} or bought {buyer}.",
++        f"I have not bought or sold {pending}.",
++    ]
++    for text in true_texts:
++        assert check_message(text, w.book) == []
++    assert [f.kind for f in check_message(f"I have not sold {pending}, I bought {buyer}.", w.book)] == ["pending_as_done"]
++
++
++def test_comma_separated_fill_clauses_do_not_share_dates():
++    rng = random.Random((SEED, "comma-fill-clauses").__repr__())
++    w = make_world(rng)
++    part, exited = first_name(w, "part"), first_name(w, "exited")
++    assert check_message(f"{part} filled on Mar 16, {exited} on Mar 14.", w.book) == []
++    assert check_message(f"{part} filled on Mar 16, and the fee posted Mar 17.", w.book) == []
++    found = check_message(f"{part} filled on Mar 16, {exited} on Mar 15.", w.book)
++    assert [(f.kind, f.ticker) for f in found] == [("fill_date_mismatch", w.role["exited"])]
++
++
++def test_elliptical_fill_chains_attribute_each_date_to_its_own_ticker():
++    rng = random.Random((SEED, "elliptical-fill-chain").__repr__())
++    w = make_world(rng)
++    part, exited, past_buy = first_name(w, "part"), first_name(w, "exited"), first_name(w, "past_buy")
++    true_text = f"{part} filled on Mar 16, {exited} on Mar 14, and {past_buy} on Mar 10."
++    assert check_message(true_text, w.book) == []
++    wrong_text = f"{part} filled on Mar 16, {exited} on Mar 14, and {past_buy} on Mar 11."
++    found = check_message(wrong_text, w.book)
++    assert [(f.kind, f.ticker) for f in found] == [("fill_date_mismatch", w.role["past_buy"])]
++
++
++def test_common_document_nouns_are_not_order_completions():
++    rng = random.Random((SEED, "document-nouns").__repr__())
++    w = make_world(rng)
++    pending = first_name(w, "pend_sell1")
++    for noun in ("recap", "summary", "memo", "overview", "deck", "brief"):
++        assert check_message(f"The {pending} {noun} is complete.", w.book) == []
++    assert [f.kind for f in check_message(f"The {pending} sale is complete.", w.book)] == ["pending_as_done"]
++
++
++if __name__ == "__main__":
++    print(report(evaluate(generate_cases())[0]))

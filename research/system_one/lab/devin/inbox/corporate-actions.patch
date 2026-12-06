@@ -1,0 +1,839 @@
+--- /dev/null
++++ b/python/orderguard_autonomy/corporate_actions.py
+@@ -0,0 +1,537 @@
++"""Corporate actions against the authoritative portfolio state.
++
++A split is not a trade and neither is a dividend, a ticker change or a cash merger, but all four change what the account holds.
++This module applies exactly those broker events to positions, working orders and trusted reference prices. It is deliberately
++conservative:
++
++* an action is applied at most once, under its broker-supplied id; the same id with different terms is an error, not a no-op
++* a split rescales the position and the reference price together; a reverse split pays cash for the fractional part
++* working orders on a split or merged-away share are only reported as must-be-cancelled. They are never resized or marked
++  cancelled here, because only the broker's record can prove that happened
++* every owner-facing line says plainly what changed and how much cash, if any, moved
++
++The functions are pure: pass the returned books forward. `CorporateActionApplier` carries the applied-action registry for one
++account, so a repeated file or a repeated day cannot apply the same action twice.
++"""
++from __future__ import annotations
++
++import json
++import math
++from dataclasses import dataclass, replace
++from datetime import date, datetime
++from decimal import Decimal
++from fractions import Fraction
++from typing import Iterable, Mapping
++
++from .state import Lifecycle, PortfolioState, WORKING, WorkingOrder
++
++CENT = Decimal("0.01")
++CENT_TOLERANCE = Decimal("0.005000001")
++
++
++class CorporateActionError(ValueError):
++    """The action is malformed or cannot be applied without losing track of value. Nothing in that action is applied."""
++
++
++def _dec(x) -> Decimal:
++    return Decimal(str(x))
++
++
++def _integral(x, label: str) -> int:
++    try:
++        d = _dec(x)
++    except Exception as e:
++        raise CorporateActionError(f"{label} must be a whole number") from e
++    if not d.is_finite() or d != d.to_integral_value():
++        raise CorporateActionError(f"{label} must be a whole number")
++    return int(d)
++
++
++def _frac(x) -> Fraction:
++    if isinstance(x, Fraction):
++        return x
++    return Fraction(_dec(x))
++
++
++def _money_fraction(x: Fraction) -> Decimal:
++    cents = abs(x * 100)
++    whole = cents.numerator // cents.denominator
++    if (cents.numerator % cents.denominator) * 2 >= cents.denominator:
++        whole += 1
++    if x < 0:
++        whole = -whole
++    return Decimal(whole) * CENT
++
++
++def _money(x: Decimal) -> Decimal:
++    return _money_fraction(Fraction(x))
++
++
++def _toward_zero(x: Fraction) -> Fraction:
++    whole = abs(x).numerator // abs(x).denominator
++    return Fraction(-whole if x < 0 else whole)
++
++
++def _as_date(x) -> date:
++    if isinstance(x, datetime):
++        return x.date()
++    if isinstance(x, date):
++        return x
++    try:
++        return date.fromisoformat(str(x))
++    except ValueError as e:
++        raise CorporateActionError(f"effective date {x!r} is not an ISO date") from e
++
++
++@dataclass(frozen=True)
++class CorporateAction:
++    """One broker corporate action.
++
++    `kind` is `split`, `dividend`, `ticker_change` or `merger`. A split ratio is `numerator` new shares for `denominator`
++    old shares: 4/1 is a forward split and 1/5 is a reverse split. Dividends and mergers use `cash_per_share`.
++    """
++    action_id: str
++    kind: str
++    symbol: str
++    effective_date: date
++    numerator: int = 1
++    denominator: int = 1
++    cash_per_share: float = 0.0
++    new_symbol: str | None = None
++
++    def __post_init__(self):
++        kind = _KINDS.get(str(self.kind).strip().lower())
++        if kind is None:
++            raise CorporateActionError(f"unknown corporate action kind {self.kind!r}")
++        object.__setattr__(self, "kind", kind)
++        object.__setattr__(self, "action_id", str(self.action_id).strip())
++        object.__setattr__(self, "symbol", str(self.symbol).strip().upper())
++        object.__setattr__(self, "effective_date", _as_date(self.effective_date))
++        object.__setattr__(self, "numerator", _integral(self.numerator, "split numerator"))
++        object.__setattr__(self, "denominator", _integral(self.denominator, "split denominator"))
++        object.__setattr__(self, "cash_per_share", float(self.cash_per_share))
++        if self.new_symbol is not None:
++            object.__setattr__(self, "new_symbol", str(self.new_symbol).strip().upper())
++        if not self.action_id:
++            raise CorporateActionError("a corporate action needs its broker-supplied id")
++        if not self.symbol:
++            raise CorporateActionError("a corporate action needs a symbol")
++        if kind == "split" and (self.numerator <= 0 or self.denominator <= 0):
++            raise CorporateActionError("a split ratio must be positive")
++        if kind in ("dividend", "merger") and (not math.isfinite(self.cash_per_share) or self.cash_per_share <= 0):
++            raise CorporateActionError("cash per share must be a positive finite number")
++        if kind == "ticker_change" and (not self.new_symbol or self.new_symbol == self.symbol):
++            raise CorporateActionError("a ticker change needs a different new symbol")
++
++    @property
++    def split_factor(self) -> Fraction:
++        return Fraction(self.numerator, self.denominator)
++
++
++_KINDS = {
++    "split": "split", "stock_split": "split", "reverse_split": "split",
++    "dividend": "dividend", "cash_dividend": "dividend",
++    "ticker": "ticker_change", "ticker_change": "ticker_change", "rename": "ticker_change",
++    "merger": "merger", "cash_merger": "merger", "merger_for_cash": "merger",
++}
++
++
++def split(action_id: str, symbol: str, effective_date, numerator: int, denominator: int = 1) -> CorporateAction:
++    return CorporateAction(action_id, "split", symbol, effective_date, numerator, denominator)
++
++
++def cash_dividend(action_id: str, symbol: str, effective_date, cash_per_share: float) -> CorporateAction:
++    return CorporateAction(action_id, "dividend", symbol, effective_date, cash_per_share=cash_per_share)
++
++
++def ticker_change(action_id: str, symbol: str, effective_date, new_symbol: str) -> CorporateAction:
++    return CorporateAction(action_id, "ticker_change", symbol, effective_date, new_symbol=new_symbol)
++
++
++def merger_for_cash(action_id: str, symbol: str, effective_date, cash_per_share: float) -> CorporateAction:
++    return CorporateAction(action_id, "merger", symbol, effective_date, cash_per_share=cash_per_share)
++
++
++def _ratio_parts(raw) -> tuple[int, int]:
++    if isinstance(raw, str):
++        text = raw.strip().lower().replace("-for-", ":").replace(" for ", ":").replace("/", ":")
++        if ":" in text:
++            a, b = text.split(":", 1)
++            return _integral(a, "split numerator"), _integral(b, "split denominator")
++        raw = text
++    fr = Fraction(str(raw)).limit_denominator(1_000_000)
++    return fr.numerator, fr.denominator
++
++
++def as_action(raw) -> CorporateAction:
++    """Accept the dataclass or a plain broker-style dictionary and return the canonical dataclass."""
++    if isinstance(raw, CorporateAction):
++        return raw
++    if not isinstance(raw, Mapping):
++        raise CorporateActionError(f"cannot read corporate action {raw!r}")
++    kind = raw.get("kind", raw.get("type", raw.get("action")))
++    canonical_kind = _KINDS.get(str(kind).strip().lower()) if kind is not None else None
++    numerator, denominator = raw.get("numerator"), raw.get("denominator", 1)
++    if numerator is None and raw.get("ratio") is not None:
++        numerator, denominator = _ratio_parts(raw["ratio"])
++    if canonical_kind == "split" and numerator is None:
++        raise CorporateActionError("a split needs a ratio or numerator")
++    amount = raw.get("cash_per_share", raw.get("amount_per_share", raw.get("amount", raw.get("consideration", 0.0))))
++    return CorporateAction(
++        raw.get("action_id", raw.get("id", "")), kind or "", raw.get("symbol", raw.get("ticker", "")),
++        raw.get("effective_date", raw.get("date", raw.get("ex_date", ""))), 1 if numerator is None else numerator, denominator,
++        cash_per_share=amount, new_symbol=raw.get("new_symbol", raw.get("to")))
++
++
++def _fingerprint(a: CorporateAction) -> str:
++    return json.dumps({"action_id": a.action_id, "kind": a.kind, "symbol": a.symbol, "effective_date": a.effective_date.isoformat(),
++                       "numerator": a.numerator, "denominator": a.denominator, "cash_per_share": repr(a.cash_per_share),
++                       "new_symbol": a.new_symbol}, sort_keys=True)
++
++
++@dataclass(frozen=True)
++class ActionOutcome:
++    action_id: str
++    kind: str
++    symbol: str
++    line: str
++    cash: float = 0.0
++    cancel_orders: tuple[str, ...] = ()
++    details: dict | None = None
++
++
++@dataclass(frozen=True)
++class CorporateActionResult:
++    """Adjusted copies of the three books. `cash_paid` is positive when the owner received cash and negative when charged."""
++    positions: dict[str, float]
++    working: dict[str, WorkingOrder]
++    marks: dict[str, float]
++    cash: float
++    cash_paid: float
++    outcomes: tuple[ActionOutcome, ...]
++    applied: dict[str, str]
++    skipped: dict[str, str]
++    state: PortfolioState | None = None
++
++    @property
++    def lines(self) -> tuple[str, ...]:
++        return tuple(o.line for o in self.outcomes)
++
++    @property
++    def cancel_orders(self) -> tuple[str, ...]:
++        return tuple(oid for o in self.outcomes for oid in o.cancel_orders)
++
++    @property
++    def applied_ids(self) -> dict[str, str]:
++        """The reusable once-only registry, keyed by action id. Pass this (or `applied`) to the next call."""
++        return dict(self.applied)
++
++
++def value_at_marks(positions: Mapping[str, float], marks: Mapping[str, float]) -> Decimal:
++    """Security value at trusted reference prices, in exact decimal arithmetic."""
++    return sum((_dec(q) * _dec(marks.get(s, 0.0)) for s, q in positions.items()), Decimal("0"))
++
++
++def _is_live_order(order) -> bool:
++    st = order.get("state") if isinstance(order, Mapping) else getattr(order, "state", None)
++    if st is None:
++        return True                                     # the caller handed us a set of working orders
++    try:
++        return Lifecycle(st) in WORKING
++    except ValueError:
++        return True                                     # unknown is treated as live rather than dropped
++
++
++def _order_symbol(order) -> str:
++    return str(order.get("symbol") if isinstance(order, Mapping) else getattr(order, "symbol", "")).upper()
++
++
++def _live_on(working: Mapping[str, object], symbol: str) -> list[str]:
++    out = []
++    for oid, order in working.items():
++        if _order_symbol(order) == symbol and _is_live_order(order):
++            order_id = (order.get("order_id") or oid) if isinstance(order, Mapping) else getattr(order, "order_id", oid)
++            out.append(str(order_id))
++    return sorted(out)
++
++
++def _orders_note(order_ids: list[str]) -> str:
++    if not order_ids:
++        return ""
++    noun = "order" if len(order_ids) == 1 else "orders"
++    return f" Cancel working {noun} {', '.join(order_ids)} before trading resumes."
++
++
++def _holding_words(qty: Decimal) -> str:
++    if qty < 0:
++        return f"{float(abs(qty)):g} shares short"
++    if qty > 0:
++        return f"{float(qty):g} shares held"
++    return "no shares held"
++
++
++def _reticker(order, symbol: str):
++    if isinstance(order, Mapping):
++        return {**order, "symbol": symbol}
++    return replace(order, symbol=symbol)
++
++
++def _check_split_value(before_qty: Fraction, before_mark: Fraction, after_qty: Fraction, after_mark: Fraction,
++                       cash: Decimal) -> None:
++    before = before_qty * before_mark
++    after = after_qty * after_mark + Fraction(cash)
++    difference = before - after
++    if abs(difference) > Fraction(CENT_TOLERANCE):
++        raise CorporateActionError(f"split accounting is out by ${float(difference):.4f}; nothing was applied")
++
++
++def _apply_one(positions: dict[str, float], working: dict[str, object], marks: dict[str, float], cash: Decimal,
++               a: CorporateAction) -> tuple[Decimal, ActionOutcome]:
++    sym = a.symbol
++    if a.kind == "split":
++        qty = _frac(positions.get(sym, 0.0))
++        mark = _frac(marks[sym]) if sym in marks else None
++        if qty and mark is None:
++            raise CorporateActionError(f"{sym} has a position but no trusted reference price for its split")
++        if qty and mark is not None and mark <= 0:
++            raise CorporateActionError(f"{sym} has a non-positive reference price")
++        factor = a.split_factor
++        reverse = factor < 1
++        after_qty = qty * factor
++        fraction = Fraction(0)
++        if reverse:
++            whole = _toward_zero(after_qty)
++            fraction = after_qty - whole
++            after_qty = whole
++        after_mark = (mark / factor) if mark is not None else None
++        cash_in_lieu = _money_fraction(fraction * after_mark) if mark is not None else Decimal("0")
++        if mark is not None:
++            _check_split_value(qty, mark, after_qty, after_mark, cash_in_lieu)
++        order_ids = _live_on(working, sym)
++        if after_qty:
++            positions[sym] = float(after_qty)
++        else:
++            positions.pop(sym, None)
++        if mark is not None:
++            marks[sym] = float(after_mark)
++        ratio = f"{a.numerator}-for-{a.denominator}"
++        bits = [f"{sym} split {ratio} on {a.effective_date.isoformat()}: {float(qty):g} shares became {float(after_qty):g} shares"]
++        if mark is not None:
++            bits.append(f"the reference price moved from ${float(mark):,.2f} to ${float(after_mark):,.2f}")
++        if cash_in_lieu:
++            verb = "paid" if cash_in_lieu > 0 else "charged"
++            bits.append(f"{verb} ${abs(float(cash_in_lieu)):,.2f} for fractional shares")
++        line = "; ".join(bits) + "." + _orders_note(order_ids)
++        return cash + cash_in_lieu, ActionOutcome(a.action_id, a.kind, sym, line, float(cash_in_lieu), tuple(order_ids),
++                                                  {"quantity_before": float(qty), "quantity_after": float(after_qty),
++                                                   "factor": float(factor)})
++
++    if a.kind == "dividend":
++        qty = _dec(positions.get(sym, 0.0))
++        payment = _money(qty * _dec(a.cash_per_share))
++        if payment > 0:
++            words = f"paid ${float(payment):,.2f} into cash"
++        elif payment < 0:
++            words = f"charged ${abs(float(payment)):,.2f} against cash for the short position"
++        elif qty:
++            words = "no cash moved because the rounded payment was below one cent"
++        else:
++            words = "no cash moved because there was no position"
++        line = (f"{sym} paid a cash dividend of ${a.cash_per_share:,.2f} per share on {a.effective_date.isoformat()}: "
++                f"{_holding_words(qty)}, {words}.")
++        return cash + payment, ActionOutcome(a.action_id, a.kind, sym, line, float(payment), details={"quantity": float(qty)})
++
++    if a.kind == "ticker_change":
++        new = a.new_symbol
++        old_mark, new_mark = marks.get(sym), marks.get(new)
++        if old_mark is not None and new_mark is not None and abs(_dec(old_mark) - _dec(new_mark)) > CENT_TOLERANCE:
++            raise CorporateActionError(f"{sym} and {new} already have different reference prices")
++        qty = float(positions.pop(sym, 0.0))
++        if qty or new in positions:
++            positions[new] = float(positions.get(new, 0.0) + qty)
++            if not positions[new]:
++                positions.pop(new, None)
++        if old_mark is not None:
++            marks[new] = float(old_mark)
++            marks.pop(sym, None)
++        moved = []
++        for oid in list(working):
++            if _order_symbol(working[oid]) == sym and _is_live_order(working[oid]):
++                working[oid] = _reticker(working[oid], new)
++                moved.append(str(oid))
++        if not moved:
++            order_words = "no working orders were open"
++        elif len(moved) == 1:
++            order_words = "one working order moved to the new ticker unchanged"
++        else:
++            order_words = f"{len(moved)} working orders moved to the new ticker unchanged"
++        line = (f"{sym} changed its ticker to {new} on {a.effective_date.isoformat()}: the position and reference price moved; "
++                f"{order_words}.")
++        return cash, ActionOutcome(a.action_id, a.kind, sym, line, details={"new_symbol": new, "quantity_after": positions.get(new, 0.0)})
++
++    # merger for cash: the share ceases to exist. Cash is contractual; open orders can only be cancelled, never resized.
++    qty = _dec(positions.get(sym, 0.0))
++    payment = _money(qty * _dec(a.cash_per_share))
++    order_ids = _live_on(working, sym)
++    positions.pop(sym, None)
++    marks.pop(sym, None)
++    if payment >= 0:
++        words = f"paid ${float(payment):,.2f} into cash"
++    else:
++        words = f"charged ${abs(float(payment)):,.2f} against cash for the short position"
++    removal = "no position was held" if not qty else f"the {_holding_words(qty)} were removed"
++    line = (f"{sym} was merged away for ${a.cash_per_share:,.2f} per share on {a.effective_date.isoformat()}: "
++            f"{removal} and {words}." + _orders_note(order_ids))
++    return cash + payment, ActionOutcome(a.action_id, a.kind, sym, line, float(payment), tuple(order_ids),
++                                         {"quantity_before": float(qty)})
++
++
++def apply_actions(positions: Mapping[str, float], working: Mapping[str, object] | Iterable[object], marks: Mapping[str, float],
++                  actions: Iterable[CorporateAction | Mapping], effective_date, *, cash: float = 0.0,
++                  applied_ids: Mapping[str, str] | None = None) -> CorporateActionResult:
++    """Apply every due action once and return adjusted copies.
++
++    `applied_ids` is the registry returned as `applied` by a previous call (or carried by CorporateActionApplier). Future
++    actions are left alone. Duplicate applications are skipped; the same id carrying different terms raises, because silently
++    treating it as a duplicate would hide bad broker data.
++    """
++    pos = {str(s).upper(): float(q) for s, q in positions.items()}
++    px = {str(s).upper(): float(p) for s, p in marks.items()}
++    if any(not math.isfinite(q) for q in pos.values()) or any(not math.isfinite(p) for p in px.values()) or not math.isfinite(float(cash)):
++        raise CorporateActionError("positions, reference prices and cash must be finite")
++    if isinstance(working, Mapping):
++        orders = dict(working)
++    else:
++        orders = {str(getattr(o, "order_id")): o for o in working}
++    as_of = _as_date(effective_date)
++    if applied_ids is not None and not isinstance(applied_ids, Mapping):
++        raise CorporateActionError("the applied-action registry must be the mapping returned by an earlier call")
++    registry = dict(applied_ids or {})
++    parsed = []
++    for i, raw in enumerate(actions):
++        a = as_action(raw)
++        parsed.append((a.effective_date, i, a))
++    outcomes = []
++    skipped = {}
++    cash_now = _dec(cash)
++    cash_start = cash_now
++    for _, _, a in sorted(parsed, key=lambda x: (x[0], x[1])):
++        if a.effective_date > as_of:
++            skipped[a.action_id] = "not yet effective"
++            continue
++        fp = _fingerprint(a)
++        if a.action_id in registry:
++            if registry[a.action_id] != fp:
++                raise CorporateActionError(f"corporate action id {a.action_id!r} was already used for different terms")
++            skipped[a.action_id] = "already applied"
++            continue
++        cash_now, outcome = _apply_one(pos, orders, px, cash_now, a)
++        registry[a.action_id] = fp
++        outcomes.append(outcome)
++    paid = cash_now - cash_start
++    return CorporateActionResult(pos, orders, px, float(cash_now), float(paid), tuple(outcomes), registry, skipped)
++
++
++class CorporateActionApplier:
++    """The applied-action registry for one account. Reusing it is what makes duplicate broker files harmless."""
++
++    def __init__(self):
++        self.applied: dict[str, str] = {}
++
++    def apply(self, positions, working, marks, actions, effective_date, *, cash: float = 0.0) -> CorporateActionResult:
++        out = apply_actions(positions, working, marks, actions, effective_date, cash=cash, applied_ids=self.applied)
++        self.applied = dict(out.applied)
++        return out
++
++    def apply_to_state(self, state: PortfolioState, actions, effective_date, *, cash: float = 0.0) -> CorporateActionResult:
++        out = apply_to_state(state, actions, effective_date, cash=cash, applied_ids=self.applied)
++        self.applied = dict(out.applied)
++        return out
++
++
++def _same_sign_entitlements(entitlements: list[Fraction], sign: int) -> bool:
++    return all(e >= 0 for e in entitlements) if sign > 0 else all(e <= 0 for e in entitlements)
++
++
++def _apportion_reverse(agent_qty: list[tuple[str, float]], factor: Fraction, target: Fraction) -> dict[str, float]:
++    """Allocate the account's whole post-reverse-split shares across agents without inventing or losing a share."""
++    entitlements = [_frac(q) * factor for _, q in agent_qty]
++    sign = 1 if target >= 0 else -1
++    if not target:
++        return {agent: 0.0 for agent, _ in agent_qty}
++    if _same_sign_entitlements(entitlements, sign):
++        if sign > 0:
++            base = [math.floor(e) for e in entitlements]
++        else:
++            base = [math.ceil(e) for e in entitlements]
++        remaining = abs(target - sum(base))
++        if remaining.denominator == 1 and int(remaining) <= len(base):
++            frac = [abs(e - b) for e, b in zip(entitlements, base)]
++            order = sorted(range(len(base)), key=lambda i: (-frac[i], agent_qty[i][0]))
++            for i in order[:int(remaining)]:
++                base[i] += sign
++            if Fraction(sum(base)) == target:
++                return {agent_qty[i][0]: float(base[i]) for i in range(len(base))}
++    # Mixed long and short agent attributions are internal netting, not separate custody accounts. Scale them exactly and put
++    # the cash-out residual on the largest holder; this preserves the account total without pretending to know a sub-account rule.
++    scaled = [_frac(q) * factor for _, q in agent_qty]
++    residual = target - sum(scaled, Fraction(0))
++    if scaled and residual:
++        i = max(range(len(scaled)), key=lambda j: abs(agent_qty[j][1]))
++        scaled[i] += residual
++    return {agent_qty[i][0]: float(scaled[i]) for i in range(len(scaled))}
++
++
++def _adjust_agent_positions(agent_positions: dict[str, dict[str, float]], outcome: ActionOutcome,
++                            action: CorporateAction) -> None:
++    details = outcome.details or {}
++    sym = outcome.symbol
++    if outcome.kind == "split":
++        factor = action.split_factor
++        target = _frac(details.get("quantity_before", 0.0)) * factor
++        if factor < 1:
++            target = _toward_zero(target)
++        holders = [(a, book.get(sym, 0.0)) for a, book in agent_positions.items() if book.get(sym, 0.0)]
++        if not holders:
++            return
++        if factor < 1:
++            new_qty = _apportion_reverse(holders, factor, target)
++        else:
++            new_qty = {a: float(_frac(q) * factor) for a, q in holders}
++        for a, _ in holders:
++            book = agent_positions.setdefault(a, {})
++            q = new_qty.get(a, 0.0)
++            if q:
++                book[sym] = q
++            else:
++                book.pop(sym, None)
++    elif outcome.kind == "ticker_change":
++        new = details.get("new_symbol")
++        for book in agent_positions.values():
++            q = book.pop(sym, 0.0)
++            if q:
++                book[new] = book.get(new, 0.0) + q
++    elif outcome.kind == "merger":
++        for book in agent_positions.values():
++            book.pop(sym, None)
++
++
++def apply_to_state(state: PortfolioState, actions: Iterable[CorporateAction | Mapping], effective_date, *, cash: float = 0.0,
++                   applied_ids: Mapping[str, str] | None = None) -> CorporateActionResult:
++    """Apply actions to a PortfolioState copy, including per-agent position attribution.
++
++    Reservations are intentionally untouched: a must-cancel order keeps its reservation until the broker proves the cancel or
++    reconciliation releases it. That can be conservative, never permissive.
++    """
++    parsed = [as_action(a) for a in actions]
++    out = apply_actions(state.positions, state.working, state.marks, parsed, effective_date, cash=cash, applied_ids=applied_ids)
++    new_state = state.copy()
++    new_state.positions = dict(out.positions)
++    new_state.marks = dict(out.marks)
++    new_state.working = dict(out.working)
++    by_id = {a.action_id: a for a in parsed}
++    for outcome in out.outcomes:
++        if outcome.action_id in by_id:
++            _adjust_agent_positions(new_state.agent_positions, outcome, by_id[outcome.action_id])
++    return CorporateActionResult(out.positions, out.working, out.marks, out.cash, out.cash_paid, out.outcomes, out.applied,
++                                 out.skipped, state=new_state)
+--- /dev/null
++++ b/python/tests/autonomy/test_corporate_actions.py
+@@ -0,0 +1,296 @@
++"""Corporate actions: positions, orders, reference prices, cash and once-only application."""
++import random
++from datetime import date
++from decimal import Decimal
++
++import pytest
++
++from orderguard_autonomy.corporate_actions import (CorporateActionApplier, CorporateActionError, apply_actions, apply_to_state,
++                                                   as_action, cash_dividend, merger_for_cash, split, ticker_change,
++                                                   value_at_marks)
++from orderguard_autonomy.state import L, PortfolioState, Reservation, WorkingOrder
++
++D = date(2026, 2, 2)
++
++
++def wo(oid, symbol="AAPL", qty=10, state=L.SUBMITTED):
++    return WorkingOrder(oid, "agent", "contract", symbol, "buy", qty, 0.0, 100.0, state, "key-" + oid)
++
++
++def test_forward_split_rescales_position_and_price_but_never_the_order():
++    positions = {"AAPL": 10.0, "MSFT": 2.0}
++    marks = {"AAPL": 100.0, "MSFT": 50.0}
++    orders = {"o1": wo("o1", qty=10), "o2": wo("o2", symbol="MSFT", qty=1)}
++    before = value_at_marks(positions, marks)
++
++    out = apply_actions(positions, orders, marks, [split("split-1", "AAPL", D, 4)], D, cash=20.0)
++
++    assert out.positions == {"AAPL": 40.0, "MSFT": 2.0}
++    assert out.marks == {"AAPL": 25.0, "MSFT": 50.0}
++    assert value_at_marks(out.positions, out.marks) == before
++    assert out.cash == 20.0 and out.cash_paid == 0.0
++    assert out.cancel_orders == ("o1",)
++    assert out.working["o1"] == orders["o1"]                       # still open at the broker, still the original size
++    assert "40 shares" in out.lines[0] and "Cancel working order o1" in out.lines[0]
++    assert positions["AAPL"] == 10.0 and marks["AAPL"] == 100.0    # the input books are not mutated
++
++
++def test_reverse_split_pays_cash_for_the_fraction_and_applies_once():
++    positions = {"AAPL": 13.0}
++    marks = {"AAPL": 100.0}
++    before = value_at_marks(positions, marks)
++    action = split("reverse-1", "AAPL", D, 1, 5)
++    applier = CorporateActionApplier()
++
++    out = applier.apply(positions, {"o1": wo("o1")}, marks, [action], D, cash=7.0)
++
++    assert out.positions == {"AAPL": 2.0}
++    assert out.marks["AAPL"] == 500.0
++    assert out.cash == pytest.approx(307.0)                        # 0.6 post-split shares at $500
++    assert out.cash_paid == pytest.approx(300.0)
++    assert value_at_marks(out.positions, out.marks) + Decimal(str(out.cash_paid)) == before
++    assert out.cancel_orders == ("o1",)
++    assert "fractional shares" in out.lines[0]
++
++    again = applier.apply(out.positions, out.working, out.marks, [action], D, cash=out.cash)
++    assert again.outcomes == () and again.skipped["reverse-1"] == "already applied"
++    assert again.positions == out.positions and again.marks == out.marks and again.cash == out.cash
++
++
++def test_the_same_action_id_with_different_terms_is_an_error_not_a_duplicate():
++    applier = CorporateActionApplier()
++    first = applier.apply({"AAPL": 10.0}, {}, {"AAPL": 100.0}, [split("same-id", "AAPL", D, 2)], D)
++    with pytest.raises(CorporateActionError, match="different terms"):
++        applier.apply(first.positions, {}, first.marks, [split("same-id", "AAPL", D, 4)], D)
++
++
++def test_cash_dividends_pay_longs_charge_shorts_and_leave_the_books_unchanged():
++    positions = {"AAPL": 10.0, "MSFT": -4.0}
++    marks = {"AAPL": 100.0, "MSFT": 50.0}
++    actions = [cash_dividend("div-a", "AAPL", D, 0.50), cash_dividend("div-m", "MSFT", D, 0.25)]
++    out = apply_actions(positions, {"o1": wo("o1")}, marks, actions, D, cash=100.0)
++
++    assert out.cash == pytest.approx(104.0)                        # +$5.00 for the long, -$1.00 for the short
++    assert out.cash_paid == pytest.approx(4.0)
++    assert out.positions == positions and out.marks == marks
++    assert out.cancel_orders == ()
++    assert "paid $5.00 into cash" in out.lines[0]
++    assert "charged $1.00" in out.lines[1]
++
++
++def test_ticker_change_moves_position_price_and_order_without_changing_size_or_value():
++    positions = {"OLD": 10.0, "NEW": 5.0}
++    marks = {"OLD": 80.0}
++    orders = {"o1": wo("o1", symbol="OLD", qty=7)}
++    before_qty = orders["o1"].quantity
++
++    out = apply_actions(positions, orders, marks, [ticker_change("rename-1", "OLD", D, "NEW")], D)
++
++    assert out.positions == {"NEW": 15.0}
++    assert out.marks == {"NEW": 80.0}
++    assert out.working["o1"].symbol == "NEW" and out.working["o1"].quantity == before_qty
++    assert out.cancel_orders == ()
++    assert value_at_marks(out.positions, out.marks) == value_at_marks(positions, {"OLD": 80.0, "NEW": 80.0})
++    assert "changed its ticker" in out.lines[0]
++
++
++def test_conflicting_reference_prices_stop_a_ticker_change():
++    with pytest.raises(CorporateActionError, match="different reference prices"):
++        apply_actions({"OLD": 1.0}, {}, {"OLD": 80.0, "NEW": 81.0}, [ticker_change("rename-1", "OLD", D, "NEW")], D)
++
++
++def test_cash_merger_removes_the_share_pays_contractual_cash_and_flags_orders():
++    positions = {"TARGET": 20.0, "MSFT": 3.0}
++    marks = {"TARGET": 40.0, "MSFT": 50.0}
++    out = apply_actions(positions, {"o1": wo("o1", symbol="TARGET")}, marks,
++                        [merger_for_cash("merger-1", "TARGET", D, 45.0)], D, cash=10.0)
++
++    assert out.positions == {"MSFT": 3.0}
++    assert out.marks == {"MSFT": 50.0}
++    assert out.cash == pytest.approx(910.0) and out.cash_paid == pytest.approx(900.0)
++    assert out.cancel_orders == ("o1",)
++    assert out.working["o1"].state == L.SUBMITTED                   # only the broker can prove the cancel
++    assert "merged away" in out.lines[0] and "$900.00" in out.lines[0]
++
++
++def test_future_actions_are_not_applied_and_actions_apply_in_effective_date_order():
++    future = split("future", "AAPL", date(2026, 3, 1), 2)
++    out = apply_actions({"AAPL": 10.0}, {}, {"AAPL": 100.0}, [future], D)
++    assert out.positions == {"AAPL": 10.0} and out.outcomes == () and out.skipped["future"] == "not yet effective"
++
++    dividend = cash_dividend("div", "AAPL", D, 1.0)
++    two_for_one = split("split", "AAPL", date(2026, 1, 1), 2)
++    out = apply_actions({"AAPL": 10.0}, {}, {"AAPL": 100.0}, [dividend, two_for_one], D)
++    assert [o.action_id for o in out.outcomes] == ["split", "div"]
++    assert out.cash_paid == pytest.approx(20.0)                    # the dividend sees the post-split share count
++
++
++def test_a_positioned_split_without_a_reference_price_fails_closed():
++    with pytest.raises(CorporateActionError, match="no trusted reference price"):
++        apply_actions({"AAPL": 10.0}, {}, {}, [split("split-1", "AAPL", D, 2)], D)
++
++
++def test_broker_style_dictionaries_are_accepted():
++    action = as_action({"id": "s1", "type": "reverse_split", "ticker": "aapl", "date": "2026-02-02", "ratio": "1:5"})
++    out = apply_actions({"AAPL": 13.0}, {}, {"AAPL": 100.0}, [action], D)
++    assert action.symbol == "AAPL" and action.numerator == 1 and action.denominator == 5
++    assert out.positions["AAPL"] == 2.0 and out.cash_paid == pytest.approx(300.0)
++
++
++def test_property_split_value_is_conserved_to_the_cent_for_long_and_short_positions():
++    rng = random.Random(4)
++    for i in range(40):
++        qty = rng.choice([-97, -13, -1, 1, 13, 97])
++        mark = rng.choice([3.21, 10.0, 77.77, 500.01])
++        n, d = rng.choice([(2, 1), (7, 1), (1, 2), (1, 5), (2, 3)])
++        positions, marks = {"X": float(qty)}, {"X": mark}
++        before = value_at_marks(positions, marks)
++        out = apply_actions(positions, {}, marks, [split(f"s{i}", "X", D, n, d)], D)
++        difference = value_at_marks(out.positions, out.marks) + Decimal(str(out.cash_paid)) - before
++        assert abs(difference) <= Decimal("0.005000001")
++
++
++def test_portfolio_state_copy_keeps_agent_attribution_and_reservations_conservative():
++    st = PortfolioState(positions={"AAPL": 13.0}, marks={"AAPL": 100.0},
++                        agent_positions={"a1": {"AAPL": 9.0}, "a2": {"AAPL": 4.0}})
++    st.working["o1"] = wo("o1")
++    st.reservations["r1"] = Reservation("r1", "o1", "firm", 1000.0, 1.0)
++
++    out = apply_to_state(st, [split("reverse-1", "AAPL", D, 1, 5)], D)
++
++    assert st.positions["AAPL"] == 13.0                            # pure: the input state is untouched
++    assert out.state is not st and out.state.positions == {"AAPL": 2.0}
++    assert sum(book.get("AAPL", 0.0) for book in out.state.agent_positions.values()) == pytest.approx(2.0)
++    assert out.state.reservations == st.reservations               # kept until the broker proves cancellation
++    assert out.cancel_orders == ("o1",)
++
++
++def test_terminal_orders_are_not_reported_for_cancellation_and_bad_numbers_fail_closed():
++    terminal = wo("done", state=L.CANCELED)
++    out = apply_actions({"AAPL": 10.0}, {"done": terminal}, {"AAPL": 100.0}, [split("s", "AAPL", D, 2)], D)
++    assert out.cancel_orders == ()
++
++    with pytest.raises(CorporateActionError):
++        cash_dividend("bad-div", "AAPL", D, 0.0)
++    with pytest.raises(CorporateActionError):
++        split("bad-split", "AAPL", D, 1, 2.5)
++    with pytest.raises(CorporateActionError):
++        apply_actions({"AAPL": float("nan")}, {}, {"AAPL": 100.0}, [split("s2", "AAPL", D, 2)], D)
++
++
++def test_the_state_applier_itself_carries_the_once_only_registry():
++    st = PortfolioState(positions={"AAPL": 10.0}, marks={"AAPL": 100.0}, agent_positions={"a1": {"AAPL": 10.0}})
++    applier = CorporateActionApplier()
++    first = applier.apply_to_state(st, [split("s", "AAPL", D, 2)], D)
++    second = applier.apply_to_state(first.state, [split("s", "AAPL", D, 2)], D)
++    assert first.state.positions == {"AAPL": 20.0}
++    assert second.outcomes == () and second.state.positions == {"AAPL": 20.0}
++
++
++def test_reverse_split_ratios_with_repeating_decimals_are_exact():
++    out = apply_actions({"X": 30.0}, {}, {"X": 100.0}, [split("exact-1-3", "X", D, 1, 3)], D)
++
++    assert out.positions == {"X": 10.0}
++    assert out.marks == {"X": 300.0}
++    assert out.cash_paid == 0.0
++    assert "fractional shares" not in out.lines[0]
++
++    short = apply_actions({"X": -30.0}, {}, {"X": 100.0}, [split("exact-short", "X", D, 1, 3)], D)
++    assert short.positions == {"X": -10.0} and short.cash_paid == 0.0
++
++    for denominator in range(2, 30):
++        for numerator in range(1, denominator):
++            quantity = float(2 * denominator)
++            result = apply_actions({"X": quantity}, {}, {"X": 100.0},
++                                   [split(f"exact-{numerator}-{denominator}", "X", D, numerator, denominator)], D)
++            assert result.positions == {"X": float(2 * numerator)}
++            assert result.cash_paid == 0.0
++
++
++def test_agent_attribution_sums_to_the_account_after_a_repeating_ratio_reverse_split():
++    st = PortfolioState(positions={"X": 30.0}, marks={"X": 100.0}, agent_positions={"a": {"X": 30.0}})
++
++    out = apply_to_state(st, [split("exact-agent", "X", D, 1, 3)], D)
++
++    assert out.state.positions == {"X": 10.0}
++    assert out.state.agent_positions == {"a": {"X": 10.0}}
++    assert sum(book.get("X", 0.0) for book in out.state.agent_positions.values()) == out.state.positions["X"]
++
++    st = PortfolioState(positions={"X": 30.0}, marks={"X": 100.0},
++                        agent_positions={"a": {"X": 10.0}, "b": {"X": 20.0}})
++    out = apply_to_state(st, [split("exact-agents", "X", D, 1, 3)], D)
++    assert out.state.agent_positions == {"a": {"X": 3.0}, "b": {"X": 7.0}}
++    assert sum(book.get("X", 0.0) for book in out.state.agent_positions.values()) == out.state.positions["X"]
++
++
++def test_a_sub_cent_dividend_on_a_real_position_does_not_claim_no_position():
++    out = apply_actions({"X": 10.0}, {}, {"X": 100.0}, [cash_dividend("tiny-div", "X", D, 0.0001)], D)
++
++    assert out.cash_paid == 0.0
++    assert "10 shares held" in out.lines[0]
++    assert "no position" not in out.lines[0]
++    assert "below one cent" in out.lines[0]
++
++
++def test_reverse_split_cashing_out_the_whole_position_zeroes_agent_attribution():
++    st = PortfolioState(positions={"X": 2.0}, marks={"X": 100.0},
++                        agent_positions={"a": {"X": 1.0}, "b": {"X": 1.0}})
++
++    out = apply_to_state(st, [split("cash-out-all", "X", D, 1, 5)], D)
++
++    assert out.state.positions == {}
++    assert out.state.agent_positions == {"a": {}, "b": {}}
++    assert sum(book.get("X", 0.0) for book in out.state.agent_positions.values()) == 0.0
++
++
++def test_ticker_change_moves_only_live_orders_and_preserves_terminal_history():
++    live = wo("live", symbol="OLD")
++    filled = wo("filled", symbol="OLD", state=L.FILLED)
++    canceled = wo("canceled", symbol="OLD", state=L.CANCELED)
++    orders = {"live": live, "filled": filled, "canceled": canceled}
++
++    out = apply_actions({"OLD": 1.0}, orders, {"OLD": 10.0}, [ticker_change("rename-live", "OLD", D, "NEW")], D)
++
++    assert out.working["live"].symbol == "NEW"
++    assert out.working["filled"] == filled
++    assert out.working["canceled"] == canceled
++
++
++def test_mapping_order_without_an_order_id_is_reported_under_its_book_key():
++    out = apply_actions({"X": 10.0}, {"k1": {"symbol": "X", "side": "buy"}}, {"X": 100.0},
++                        [split("map-key", "X", D, 2)], D)
++
++    assert out.cancel_orders == ("k1",)
++    assert "k1" in out.lines[0]
++    assert "None" not in out.lines[0]
++
++
++def test_split_on_an_unheld_symbol_with_a_non_positive_mark_is_a_harmless_no_op():
++    out = apply_actions({}, {}, {"X": 0.0}, [split("unheld-zero-mark", "X", D, 2)], D)
++
++    assert out.positions == {}
++    assert out.marks == {"X": 0.0}
++    assert len(out.outcomes) == 1
++    assert out.cash_paid == 0.0
++
++
++def test_broker_style_split_without_ratio_or_numerator_fails_closed():
++    malformed = {"id": "s1", "type": "split", "ticker": "X", "date": "2026-02-02"}
++    applier = CorporateActionApplier()
++
++    with pytest.raises(CorporateActionError, match="ratio or numerator"):
++        applier.apply({"X": 10.0}, {}, {"X": 100.0}, [malformed], D)
++
++    corrected = {**malformed, "ratio": "4:1"}
++    out = applier.apply({"X": 10.0}, {}, {"X": 100.0}, [corrected], D)
++    assert out.positions == {"X": 40.0}
++    assert out.marks == {"X": 25.0}
++
++
++def test_an_empty_registry_fingerprint_does_not_hide_conflicting_terms():
++    first = apply_actions({"X": 10.0}, {}, {"X": 100.0}, [split("same-id", "X", D, 2)], D)
++    registry = dict(first.applied)
++    registry["same-id"] = ""
++
++    with pytest.raises(CorporateActionError, match="different terms"):
++        apply_actions({"X": 20.0}, {}, {"X": 50.0}, [split("same-id", "X", D, 4)], D, applied_ids=registry)

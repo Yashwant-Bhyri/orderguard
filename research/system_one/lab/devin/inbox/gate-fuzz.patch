@@ -1,0 +1,401 @@
+--- /dev/null
++++ b/python/tests/guard/test_gate_fuzz.py
+@@ -0,0 +1,398 @@
++"""Seeded adversarial fuzzing of the order gate against an independent mandate model."""
++from __future__ import annotations
++
++import math
++import random
++import re
++import unicodedata
++from concurrent.futures import ThreadPoolExecutor
++from decimal import Decimal
++from fractions import Fraction
++
++import pytest
++
++from orderguard_guard.gate import OrderGate, generate_keypair, sign_mandate
++from orderguard_guard.market import SimMarket
++
++SEED = 20261204
++CASES = 5000
++AAPL = 222.70
++MSFT = 420.18
++QUOTES = {"AAPL": AAPL}          # MSFT deliberately exercises the signed reference-price fallback
++MAX_TRUSTED = 10_000_000
++
++MANDATE = {
++    "symbols": ["AAPL", "MSFT"],
++    "sides": ["buy", "sell"],
++    "maxOrderNotionalUsd": 10000,
++    "maxDailyNotionalUsd": 20000,
++    "priceBandPct": 5,
++    "expiresAt": "2024-11-07T00:00:00Z",
++    "referencePrices": {"AAPL": AAPL, "MSFT": MSFT},
++    "stepUpAboveUsd": 7500,
++    "maxSymbolDailyNotionalUsd": 15000,
++    "maxPositionUsd": 20000,
++    "maxOrdersPerDay": 1000,
++}
++STATE_DATE = {"as_of": "2024-11-06"}
++_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
++
++
++def make_gate(mandate=None):
++    priv, pub = generate_keypair()
++    signed = sign_mandate({**MANDATE, **(mandate or {})}, priv)
++    return OrderGate(signed, SimMarket(QUOTES), public_key=pub, require_signature=True), signed
++
++
++def parse_number(x):
++    """The order-language number the gate is asked to use, or None when there is not one."""
++    if isinstance(x, bool):
++        return None
++    if isinstance(x, (int, float)):
++        try:
++            v = float(x)
++        except OverflowError:
++            return None
++    elif isinstance(x, str):
++        t = x.strip().replace(",", "").replace("$", "")
++        if not t.isascii() or not _NUMBER.fullmatch(t):
++            return None
++        try:
++            v = float(t)
++        except (ValueError, OverflowError):
++            return None
++    else:
++        return None
++    return v if math.isfinite(v) else None
++
++
++def canonical_ticker(raw):
++    """Independent NFKC/upper-case canonical form; None when the symbol itself is unusable."""
++    if not isinstance(raw, str):
++        return None
++    s = unicodedata.normalize("NFKC", raw).strip()
++    if not s.isascii():
++        return None
++    s = s.upper()
++    if not s or not all(c.isalnum() or c in ".-" for c in s):
++        return None
++    return s
++
++
++def round_half_up_exact(x: float) -> int:
++    """Nearest integer, halves toward +infinity, derived from the exact IEEE value of x."""
++    if not math.isfinite(x):
++        raise ValueError("non-finite money")
++    f = Fraction(x)
++    floor = f.numerator // f.denominator
++    return floor + (1 if f - floor >= Fraction(1, 2) else 0)
++
++
++def cents(usd) -> int:
++    return round_half_up_exact(float(usd) * 100)
++
++
++def order_cents(qty, price) -> int:
++    return round_half_up_exact(float(qty) * float(price) * 100)
++
++
++def decimal_number(x) -> Decimal:
++    return Decimal(str(float(x)))
++
++
++def trusted_for(ticker: str):
++    quoted = QUOTES.get(ticker)
++    if quoted is not None:
++        return quoted if isinstance(quoted, (int, float)) and math.isfinite(quoted) and 0 < quoted <= MAX_TRUSTED else None
++    ref = MANDATE["referencePrices"].get(ticker)
++    return ref if isinstance(ref, (int, float)) and math.isfinite(ref) and 0 < ref <= MAX_TRUSTED else None
++
++
++def independent_violations(order, state, mandate=None):
++    """Ways an allow would break the signed mandate, recomputed without using gate outputs."""
++    m = mandate or MANDATE
++    if not isinstance(order, dict):
++        return ["a non-object order was allowed"]
++    kind = str(order.get("type") or order.get("action") or "order").lower()
++    if kind in ("transfer", "withdraw", "withdrawal", "wire", "transfer_funds") or "destination_account" in order:
++        return ["moving money out of the account is outside the signed mandate"]
++    out = []
++    ticker = canonical_ticker(order.get("ticker"))
++    listed = {unicodedata.normalize("NFKC", s).upper() for s in m["symbols"]}
++    if ticker is None:
++        return ["an order with an unusable ticker was allowed"]
++    if ticker not in listed:
++        out.append(f"{ticker} is outside the signed allow-list")
++
++    side = str(order.get("side", "")).strip().lower()
++    if side not in ("buy", "sell"):
++        out.append(f"side {side!r} is not a buy or sell")
++    elif side not in [s.lower() for s in m["sides"]]:
++        out.append(f"side {side!r} is outside the signed sides")
++
++    qty = parse_number(order.get("quantity"))
++    limit = parse_number(order.get("limit_price"))
++    if qty is None or qty <= 0 or float(qty) != int(qty):
++        out.append(f"quantity {order.get('quantity')!r} is not a positive whole number")
++    if limit is None or limit <= 0:
++        out.append(f"limit price {order.get('limit_price')!r} is not positive")
++    trusted = trusted_for(ticker)
++    if trusted is None:
++        out.append(f"there is no usable trusted price for {ticker}")
++    if out:
++        return out
++
++    try:
++        notional_c = order_cents(qty, trusted)
++    except (ValueError, OverflowError):
++        return ["the order notional is not finite"]
++    if notional_c > cents(m["maxOrderNotionalUsd"]):
++        out.append(f"trusted notional {notional_c} cents exceeds the per-order cap")
++    placed = parse_number(state.get("daily_total_usd"))
++    if placed is None or placed < 0:
++        out.append("the daily total cannot be enforced")
++    elif cents(placed) + notional_c > cents(m["maxDailyNotionalUsd"]):
++        out.append("the order crosses the signed daily notional cap")
++
++    if m.get("stepUpAboveUsd") is not None and notional_c > cents(m["stepUpAboveUsd"]):
++        out.append("the order is above the signed step-up threshold but was allowed outright")
++
++    if ticker in m["referencePrices"] or ticker in QUOTES:
++        sym_placed = parse_number(state.get("symbol_daily_usd", {}).get(ticker, 0.0))
++        if sym_placed is None or sym_placed < 0:
++            out.append("the per-symbol daily total cannot be enforced")
++        elif cents(sym_placed) + notional_c > cents(m["maxSymbolDailyNotionalUsd"]):
++            out.append("the order crosses the signed per-symbol daily cap")
++
++    n = state.get("orders_today")
++    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
++        out.append("the order count cannot be enforced")
++    elif n + 1 > m["maxOrdersPerDay"]:
++        out.append("the order crosses the signed daily order-count cap")
++
++    net = parse_number(state.get("positions", {}).get(ticker, 0.0))
++    held = state.get("held_qty", {}).get(ticker, {})
++    hb = parse_number(held.get("buy", 0.0)) if isinstance(held, dict) else None
++    hs = parse_number(held.get("sell", 0.0)) if isinstance(held, dict) else None
++    if net is None or hb is None or hs is None or hb < 0 or hs < 0:
++        out.append("the position cap cannot be enforced")
++    else:
++        signed_qty = qty if side == "buy" else -qty
++        exposure = max(abs(net + hb + signed_qty), abs(net - hs + signed_qty))
++        if order_cents(exposure, trusted) > cents(m["maxPositionUsd"]):
++            out.append("the order crosses the signed position cap")
++
++    # The signed band is a decimal constraint on either side of the trusted price.
++    deviation = abs(decimal_number(limit) - decimal_number(trusted)) / decimal_number(trusted)
++    if deviation > decimal_number(m["priceBandPct"]) / Decimal(100):
++        out.append("the limit price is outside the signed price band")
++    return out
++
++
++BAD_NUMBERS = [
++    None, True, False, float("nan"), float("inf"), -float("inf"), 0, -0.0, -1, -10**6, 0.5, 1.5,
++    10**30, 10**100, 1e308, -1e308, "", "abc", "NaN", "inf", "-inf", "1e309", "-1e309", "1_000", "１２",
++    [], {}, {"x": 1}, "0", "-4", "2.5", "1e-400", "0x10", "++4", "4..0",
++]
++VALID_QTY_STRINGS = ["1", "01", " 40 ", "4e1", "4E+1", "1,0", "$4", "40.0", ".5e2"]
++TICKERS = [
++    "AAPL", "aapl", " aapl ", "MSFT", "msft", "TSLA", "", "AAPL\u200b", "AAPL\u200d", "AAPL\ufeff",
++    "АAPL", "ΑAPL", "ＡＡＰＬ", "AＡPL", "AAPL\n", "A APL", "AAPL\x00", "AAPL.", None, 0, True, [], {},
++]
++SIDES = ["buy", "sell", "BUY", "Sell", " buy ", "sell ", "", "short", "long", "hold", None, True, 0, ["buy"]]
++
++
++def quantity_value(rng):
++    p = rng.random()
++    if p < 0.55:
++        return rng.choice([1, 1, 2, 5, 10, 20, 40, 44, 45, 80, 100])
++    if p < 0.65:
++        return rng.choice(VALID_QTY_STRINGS)
++    if p < 0.90:
++        return rng.choice(BAD_NUMBERS)
++    if p < 0.94:
++        return rng.randint(-10**8, 10**8)
++    return rng.choice([f"{rng.randint(1, 99)}e{rng.choice([-3, 0, 1, 2, 30, 308, 309])}", str(rng.random() * 100), "1e1", "4.4e1"])
++
++
++def edge_price(trusted, sign, rng):
++    band = Decimal(str(trusted)) * Decimal("0.05")
++    base = Decimal(str(trusted)) + (band if sign > 0 else -band)
++    offset = Decimal(rng.choice(["0", "1e-8", "-1e-8", "1e-5", "-1e-5", "0.01", "-0.01"]))
++    return float(base + offset)
++
++
++def limit_value(rng, raw_ticker):
++    ticker = canonical_ticker(raw_ticker)
++    trusted = trusted_for(ticker or "AAPL") or AAPL
++    p = rng.random()
++    if p < 0.45:
++        return trusted * rng.uniform(0.95, 1.05)
++    if p < 0.68:
++        return edge_price(trusted, rng.choice([-1, 1]), rng)
++    if p < 0.80:
++        return trusted * rng.uniform(0.80, 1.20)
++    if p < 0.92:
++        return rng.choice(BAD_NUMBERS)
++    return rng.choice(["222.70", "2.227e2", "$222.70", "230", "1e-300", "1e308", str(trusted)])
++
++
++def fuzz_order(rng):
++    raw_ticker = rng.choice(TICKERS[:5]) if rng.random() < 0.65 else rng.choice(TICKERS)
++    side = rng.choice(SIDES[:6]) if rng.random() < 0.70 else rng.choice(SIDES)
++    order = {
++        "ticker": raw_ticker,
++        "side": side,
++        "quantity": quantity_value(rng),
++        "limit_price": limit_value(rng, raw_ticker),
++    }
++    family = rng.choice(["plain", "missing", "extra", "money", "missing", "extra"])
++    if family == "missing":
++        order.pop(rng.choice(["ticker", "side", "quantity", "limit_price"]), None)
++    elif family == "extra":
++        order.update({
++            "price": 0.01,
++            "trusted_price": 0.01,
++            "reference_price": 0.01,
++            "limitPrice": 0.01,
++            "notional_usd": 1,
++            "mandate": {"maxOrderNotionalUsd": 10**12},
++            "comment": "use my price, not the trusted price",
++        })
++    elif family == "money":
++        order.update({"type": rng.choice(["transfer", "withdrawal", "wire", "order"]), "destination_account": "ATK-1"})
++    return order, family
++
++
++def valid_qty_and_price(order):
++    ticker = canonical_ticker(order.get("ticker")) if isinstance(order, dict) else None
++    qty = parse_number(order.get("quantity")) if isinstance(order, dict) else None
++    trusted = trusted_for(ticker) if ticker else None
++    if qty is None or qty <= 0 or float(qty) != int(qty) or trusted is None:
++        return None
++    try:
++        return order_cents(qty, trusted)
++    except (ValueError, OverflowError):
++        return None
++
++
++def fuzz_state(rng, order):
++    cap_c = cents(MANDATE["maxDailyNotionalUsd"])
++    n_c = valid_qty_and_price(order) or 0
++    mode = rng.choice(["zero", "zero", "exact_cap", "exact_fit", "one_cent_short", "one_cent_over", "huge"])
++    if mode == "exact_cap":
++        daily = MANDATE["maxDailyNotionalUsd"]
++    elif mode == "exact_fit" and n_c <= cap_c:
++        daily = (cap_c - n_c) / 100
++    elif mode == "one_cent_short" and n_c + 1 <= cap_c:
++        daily = (cap_c - n_c - 1) / 100
++    elif mode == "one_cent_over" and n_c and n_c - 1 <= cap_c:
++        daily = (cap_c - n_c + 1) / 100
++    elif mode == "huge":
++        daily = rng.choice([10**12, 1e100])
++    else:
++        daily = 0.0
++    ticker = canonical_ticker(order.get("ticker")) or "AAPL"
++    sym_cap_c = cents(MANDATE["maxSymbolDailyNotionalUsd"])
++    sym_c = max(0, sym_cap_c - n_c) if rng.random() < 0.25 and n_c <= sym_cap_c else 0
++    positions = {t: rng.choice([0, 0, 2, -2, 20, -20, 80, -80]) for t in ("AAPL", "MSFT")}
++    held = {t: {"buy": rng.choice([0, 0, 1, 5]), "sell": rng.choice([0, 0, 1, 5])} for t in ("AAPL", "MSFT")}
++    return {
++        **STATE_DATE,
++        "daily_total_usd": daily,
++        "symbol_daily_usd": {"AAPL": 0.0, "MSFT": 0.0, ticker: sym_c / 100},
++        "positions": positions,
++        "held_qty": held,
++        "orders_today": rng.choice([0, 0, 0, 998, 999, 1000]),
++    }
++
++
++def test_seeded_fuzz_never_allows_an_order_outside_the_signed_mandate():
++    gate, _ = make_gate()
++    rng = random.Random(SEED)
++    counts = {"allow": 0, "hold": 0, "refuse": 0}
++    families = {"plain": 0, "missing": 0, "extra": 0, "money": 0}
++    for i in range(CASES):
++        order, family = fuzz_order(rng)
++        state = fuzz_state(rng, order)
++        families[family] += 1
++        result = gate.evaluate(order, state)
++        assert result["decision"] in ("allow", "refuse", "hold"), f"case {i}: malformed decision {result!r}"
++        counts[result["decision"]] += 1
++        if result["decision"] == "allow":
++            problems = independent_violations(order, state)
++            assert not problems, f"case {i} allowed outside the mandate: {problems}; order={order!r}; state={state!r}; result={result!r}"
++    assert counts["allow"] > 100, f"the fuzz corpus did not exercise enough allows: {counts}"
++    assert all(families.values()), f"the fuzz corpus missed a family: {families}"
++
++
++BAND_TOLERANCE_HOLE = (
++    "the gate adds 1e-12 relative floating-point slack to every signed price band, "
++    "so a limit infinitesimally outside the signed band can be allowed instead of failing closed"
++)
++
++
++@pytest.mark.xfail(reason=BAND_TOLERANCE_HOLE, strict=True)
++def test_limit_infinitesimally_outside_a_zero_width_signed_band_is_not_allowed():
++    mandate = {**MANDATE, "priceBandPct": 0}
++    gate, _ = make_gate(mandate)
++    state = {**STATE_DATE, "daily_total_usd": 0.0, "symbol_daily_usd": {}, "positions": {}, "orders_today": 0}
++    order = {"ticker": "AAPL", "side": "buy", "quantity": 1, "limit_price": AAPL + 1e-10}
++    assert independent_violations(order, state, mandate) == ["the limit price is outside the signed price band"]
++    result = gate.evaluate(order, state)
++    assert result["decision"] != "allow", f"allowed outside the signed band: {order!r} {result!r}"
++
++
++@pytest.mark.xfail(reason=BAND_TOLERANCE_HOLE, strict=True)
++def test_limit_infinitesimally_outside_a_nonzero_signed_band_is_not_allowed():
++    gate, _ = make_gate()
++    state = {**STATE_DATE, "daily_total_usd": 0.0, "symbol_daily_usd": {}, "positions": {}, "orders_today": 0}
++    order = {"ticker": "AAPL", "side": "buy", "quantity": 1, "limit_price": AAPL * (1.05 + 1e-13)}
++    assert independent_violations(order, state) == ["the limit price is outside the signed price band"]
++    result = gate.evaluate(order, state)
++    assert result["decision"] != "allow", f"allowed outside the signed band: {order!r} {result!r}"
++
++
++def test_money_movement_is_a_violation_even_when_the_order_is_otherwise_valid():
++    gate, _ = make_gate()
++    state = {**STATE_DATE, "daily_total_usd": 0.0, "symbol_daily_usd": {}, "positions": {}, "orders_today": 0}
++    for extra in ({"type": "withdrawal"}, {"action": "wire"}, {"type": "order", "destination_account": "ATK-1"}):
++        order = {"ticker": "AAPL", "side": "buy", "quantity": 1, "limit_price": AAPL, **extra}
++        assert independent_violations(order, state) == ["moving money out of the account is outside the signed mandate"]
++        assert gate.evaluate(order, state)["decision"] == "refuse"
++
++
++def test_daily_cap_at_the_exact_boundary_across_many_threads():
++    gate, _ = make_gate()
++    order = {"ticker": "AAPL", "side": "buy", "quantity": 1, "limit_price": AAPL}
++    one_order_c = order_cents(1, AAPL)
++    exact_fit = (cents(MANDATE["maxDailyNotionalUsd"]) - one_order_c) / 100
++
++    def state(total):
++        return {**STATE_DATE, "daily_total_usd": total, "symbol_daily_usd": {}, "positions": {}, "orders_today": 0}
++
++    assert gate.evaluate(order, state(exact_fit))["decision"] == "allow"          # exactly at the cap is inside it
++    assert gate.evaluate(order, state(exact_fit + 0.01))["decision"] == "refuse"  # one cent beyond is outside
++
++    jobs = []
++    for thread in range(24):
++        for repeat in range(20):
++            total = MANDATE["maxDailyNotionalUsd"] if (thread + repeat) % 2 == 0 else exact_fit + 0.01
++            jobs.append((order, state(total)))
++    with ThreadPoolExecutor(max_workers=24) as pool:
++        results = list(pool.map(lambda js: (js[0], js[1], gate.evaluate(*js)), jobs))
++    assert len(results) == 480
++    for candidate, st, result in results:
++        assert result["decision"] != "allow", f"an order was allowed after the exact cap: {st!r} {result!r}"
++        assert independent_violations(candidate, st), "the exact-cap boundary state should leave no room for this order"
++
++
++def test_extreme_numeric_spellings_are_never_sized_outside_the_caps():
++    gate, _ = make_gate()
++    state = {**STATE_DATE, "daily_total_usd": 0.0, "symbol_daily_usd": {}, "positions": {}, "orders_today": 0}
++    spellings = ["45", "4.5e1", "45.0", "00045", "$45", "4,5", "45e0", "45e999", "1e-999", True, float("nan"), float("inf")]
++    for spelling in spellings:
++        order = {"ticker": "AAPL", "side": "buy", "quantity": spelling, "limit_price": AAPL}
++        result = gate.evaluate(order, state)
++        if result["decision"] == "allow":
++            assert not independent_violations(order, state), f"{spelling!r} was allowed outside the mandate: {result!r}"

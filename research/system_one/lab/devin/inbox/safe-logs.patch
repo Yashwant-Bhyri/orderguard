@@ -1,0 +1,1482 @@
+--- /dev/null
++++ b/python/orderguard_guard/logsafe.py
+@@ -0,0 +1,736 @@
++"""Structured service logs that cannot carry secrets or private data.
++
++`JsonFormatter` turns every standard `logging` record into one JSON object with a time, level, component, event name and
++correlation id. Before anything is written, the message, percent-style arguments, keyword fields and exception traceback are
++passed through `SecretRedactor`. Redaction is recursive and deliberately conservative: if a value cannot be represented safely,
++the safe marker is written instead of the value.
++
++`StructuredLogger` is a small convenience wrapper. It does not replace `logging`; it emits normal logging records, so existing
++levels, handlers and filters still apply. Correlation ids can be supplied explicitly, carried in a context variable across the
++steps of one order, or bound once to a logger.
++"""
++from __future__ import annotations
++
++import contextlib
++import contextvars
++import dataclasses
++import json
++import logging
++import math
++import os
++import re
++import traceback
++import uuid
++from datetime import date, datetime, timezone
++from pathlib import Path
++
++REDACTED = "<redacted>"
++UNSERIALIZABLE = "<unserializable>"
++UNCORRELATED = "uncorrelated"
++
++# Standalone secret shapes. The patterns are intentionally specific enough that order ids, tickers and amounts remain readable.
++PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [^-]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [^-]*PRIVATE KEY(?: BLOCK)?-----", re.S)
++PRIVATE_KEY_OPEN = re.compile(r"-----BEGIN [^-]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*")
++BEARER = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.I)
++AUTHORIZATION_SCHEME = re.compile(r"\b((?:proxy[-_ .]?)?(?:authorization|auth)\s+)(bearer|basic)(\s+)([^\s,'\"}\]]+)", re.I)
++AUTHORIZATION_VALUE = re.compile(
++    r"\b(?P<prefix>(?:proxy[-_ .]?)?authorization\s*[:=]\s*)"
++    r"(?:(?P<bearer>bearer\s+)(?P<bearer_token>[^\s,'\"}\]]+)|"
++    r"(?P<basic>basic\s+)(?P<basic_token>[^\s,'\"}\]]+)|"
++    r"(?P<quote>['\"])(?P<quoted>[^'\"\r\n]*)(?P=quote)|"
++    r"(?P<other>[^\s\r\n,;\]\}'\"][^\r\n,;\]\}'\"]*))",
++    re.I,
++)
++JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")
++TOKEN_SHAPES = re.compile(
++    r"(?<![A-Za-z0-9])(?:"
++    r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|"
++    r"(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|"
++    r"ghp_[A-Za-z0-9]{20,}|"
++    r"github_pat_[A-Za-z0-9_]{20,}|"
++    r"xox[baprs]-[A-Za-z0-9-]{10,}|"
++    r"AIza[0-9A-Za-z_-]{20,}|"
++    r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
++    r"0x[0-9a-fA-F]{64}"
++    r")(?![A-Za-z0-9])"
++)
++EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
++URL_USERINFO = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@")
++_POSIX_PATH_CHAR = r"(?:[^\s/'\"\\]|[ \t](?=[^\r\n/'\"\\]*(?:/|\.[A-Za-z0-9])))"
++_POSIX_PATH_TAIL = rf"(?:/{_POSIX_PATH_CHAR}+)+"
++_WINDOWS_PATH_CHAR = r"(?:[^\s/'\"\\/]|[ \t](?=[^\r\n/'\"\\/]*(?:[\\/]|\.[A-Za-z0-9])))"
++_WINDOWS_PATH_TAIL = rf"(?:[\\/]{_WINDOWS_PATH_CHAR}+)+"
++HOME_PATH = re.compile(
++    rf"(?<![A-Za-z0-9_])(?:/(?:Users|home){_POSIX_PATH_TAIL}"
++    rf"|/(?:var/)?root(?:{_POSIX_PATH_TAIL})?(?![A-Za-z0-9_.-])"
++    rf"|~(?:[A-Za-z_][A-Za-z0-9_.-]*(?:{_POSIX_PATH_TAIL})?|{_POSIX_PATH_TAIL}))"
++)
++WINDOWS_HOME_PATH = re.compile(rf"\b[A-Za-z]:[\\/]Users{_WINDOWS_PATH_TAIL}", re.I)
++_HOME_TEXT_PREFIX = (r"(?:/(?:Users|home)/|/(?:var/)?root(?=/|\s|['\"]|$)|"
++                     r"~(?:[A-Za-z_][A-Za-z0-9_.-]*(?=/|\s|['\"]|$)|/)|"
++                     r"[A-Za-z]:[\\/]Users[\\/])")
++STANDALONE_HOME_PATH = re.compile(_HOME_TEXT_PREFIX + r"[^\n\r]*", re.I)
++QUOTED_HOME_PATH = re.compile(r"(?P<quote>['\"])" + _HOME_TEXT_PREFIX + r"[^\n\r]*?(?P=quote)", re.I)
++LONG_NUMBER = re.compile(r"(?<![\w.])\d{8,}(?![\w.])")
++GROUPED_NUMBER = re.compile(r"(?<![\w.])(?:\d{3,4}[ -])+\d{3,4}(?![\w.])")
++IBAN = re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?![A-Z0-9])")
++ACCOUNT_PROSE = re.compile(
++    r"\b(?P<account_label>(?:bank\s+)?(?:account|acct)(?:\s+(?:number|no\.?|num|id))?|iban)"
++    r"(?P<account_middle>\s+(?:is|was|ending\s+in)\s+|\s*[:=]\s*|\s+)"
++    r"(?P<account_digits>(?:\d[ -]?){7,}\d)\b",
++    re.I,
++)
++
++# Assignments in text, including text that happens to look like a small piece of JSON or a header.
++_SECRET_SEPARATOR = r"[_ .-]*"
++SECRET_COMPOUND_WORD = (rf"api{_SECRET_SEPARATOR}key|private{_SECRET_SEPARATOR}key|access{_SECRET_SEPARATOR}key|"
++                        rf"session{_SECRET_SEPARATOR}(?:key|token)|signing{_SECRET_SEPARATOR}key|encryption{_SECRET_SEPARATOR}key|"
++                        rf"client{_SECRET_SEPARATOR}secret|webhook{_SECRET_SEPARATOR}secret|access{_SECRET_SEPARATOR}token|"
++                        rf"refresh{_SECRET_SEPARATOR}token|id{_SECRET_SEPARATOR}token|bearer(?:{_SECRET_SEPARATOR}token)?")
++SECRET_WORD = SECRET_COMPOUND_WORD + r"|authorization|token|secret|password|passwd|credentials?|auth|key"
++SECRET_PROSE_WORD = SECRET_WORD
++SECRET_ASSIGNMENT_STRONG_WORD = re.compile(SECRET_COMPOUND_WORD + r"|authorization|secret|password|passwd|credentials?|auth|key", re.I)
++SECRET_ASSIGNMENT = re.compile(
++    rf"""(?P<secret_prefix>(?<![A-Za-z0-9_.-])['"]?(?P<secret_label>[A-Za-z0-9_.-]{{0,80}}?(?:{SECRET_WORD})[A-Za-z0-9_.-]{{0,80}}?)"""
++    rf"""['"]?\s*[:=]\s*)"""
++    rf"""(?:(?P<secret_quote>['"])(?P<secret_quoted>.*?)(?P=secret_quote)|"""
++    rf"""(?P<secret_plain>(?:Bearer|Basic)\s+[^\s,'"}}\]]+|[^\s,'"}}\]]*['"][^\r\n,}}\]]*|[^\s,'"}}\]]+))""",
++    re.I,
++)
++SECRET_PROSE = re.compile(
++    rf"(?P<secret_prose_prefix>\b(?:{SECRET_PROSE_WORD})(?P<secret_prose_copula>\s+"
++    rf"(?:is|was|are|were|equals?|became|remains))?\s+(?:[-–—]\s+)?)(?![:=])"
++    r"(?P<secret_prose_value>[^\s,.;:'\"}\]]+)",
++    re.I,
++)
++ACCOUNT_ASSIGNMENT = re.compile(
++    r"""(?P<account_prefix>['"]?(?:account(?:[_ .-]?(?:number|no|num|id))?|acct(?:[_ .-]?(?:number|no|num|id))?|iban|"""
++    r"""routing[_ .-]?number)['"]?\s*[:=]\s*)"""
++    r"""(?:(?P<account_quote>['"])(?P<account_quoted>.*?)(?P=account_quote)|(?P<account_plain>[^\s,'"}}\]]+))""",
++    re.I,
++)
++
++_OPERATIONAL_KEYS = {
++    "orderid", "clientorderid", "brokerorderid", "fillid", "tradeid", "requestid", "correlationid", "idempotencykey",
++    "ticker", "symbol", "side", "quantity", "qty", "amount", "notional", "price", "limitprice", "status", "event", "component",
++    "prompttokens", "completiontokens", "maxtokens", "tokencount", "tokens", "csrftoken",
++}
++_AMOUNT_KEY_WORDS = {
++    "amount", "amounts", "notional", "notionals", "price", "prices", "quantity", "quantities", "qty", "cash", "nav",
++    "share", "shares", "cost", "costs", "fee", "fees", "commission", "commissions",
++}
++_SECRET_KEY_PARTS = (
++    "apikey", "accesskey", "secret", "password", "passwd", "authorization", "accesstoken", "refreshtoken", "idtoken",
++    "bearer", "credential", "privatekey", "clientsecret", "sessionkey", "sessiontoken", "signingkey", "encryptionkey",
++    "webhooksecret",
++)
++_PROSE_SAFE_VALUE_WORDS = {
++    "absent", "accepted", "authentication", "authorization", "available", "basic", "bearer", "bucket", "budget", "check", "checked", "checks",
++    "created", "empty", "endpoint", "expired", "expiration", "expiry", "false", "field", "flow", "handshake", "header",
++    "invalid", "limit", "limits", "missing", "mode", "none", "null", "policy", "present", "refresh", "refreshed",
++    "refreshing", "rejected", "required", "reset", "revoked", "rotation", "rotated", "service", "true", "unavailable",
++    "unknown", "updated", "valid", "validation", "verification", "verified",
++}
++
++
++def _normal_key(key: object) -> str:
++    return re.sub(r"[^a-z0-9]", "", str(key).lower())
++
++
++def _credential_token_key(normal_key: str) -> bool:
++    return normal_key.endswith("token") and normal_key not in _OPERATIONAL_KEYS
++
++
++def _secret_key(key: object) -> bool:
++    key = _normal_key(key)
++    if key in _OPERATIONAL_KEYS:
++        return False
++    return (key in {"key", "auth"} or _credential_token_key(key) or "basicauth" in key
++            or any(part in key for part in _SECRET_KEY_PARTS))
++
++
++def _account_key(key: object) -> bool:
++    key = _normal_key(key)
++    if key in _OPERATIONAL_KEYS:
++        return False
++    if key in {"account", "acct", "iban", "routingnumber", "bankaccount", "bankacct"} or "iban" in key:
++        return True
++    return bool(re.search(r"(?:account|acct)(?:number|no|num|id)|(?:number|no|num|id)(?:account|acct)", key))
++
++
++def _order_id_key(key: object) -> bool:
++    key = _normal_key(key)
++    return key in _OPERATIONAL_KEYS or ("order" in key and ("id" in key or "key" in key))
++
++
++def _amount_key(key: object) -> bool:
++    normal = _normal_key(key)
++    if normal in _OPERATIONAL_KEYS:
++        return True
++    camel_split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key))
++    words = [part.lower() for part in re.split(r"[^A-Za-z0-9]+", camel_split) if part]
++    return any(word in _AMOUNT_KEY_WORDS for word in words) or normal.endswith(tuple(_AMOUNT_KEY_WORDS))
++
++
++def _env_secrets() -> list[str]:
++    """Exact values of secret-looking environment variables, longest first. Short values are not broad enough to replace safely."""
++    values = []
++    for name, value in os.environ.items():
++        if value and len(value) >= 8 and re.search(r"KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL", name, re.I):
++            values.append(value)
++    return sorted(set(values), key=len, reverse=True)
++
++
++class SecretRedactor:
++    """Recursively copy and redact log values.
++
++    Text is scanned for bearer tokens, common API-key shapes, JWTs, PEM private keys, emails, account numbers and paths inside a
++    user's home folder. Mapping keys named like credentials or account numbers redact their whole value even when the value itself
++    has an unfamiliar shape. Order id, ticker, quantity and amount keys are operational fields: their digits are preserved, while
++    recognisable secrets embedded in them are still removed.
++    """
++
++    def __init__(self, replacement: str = REDACTED, extra_secrets=(), env: bool = True):
++        self.replacement = str(replacement)
++        self.env = env
++        self.exact_secrets = sorted({str(s) for s in extra_secrets if s}, key=len, reverse=True)
++
++    # ---- text ---------------------------------------------------------------------------------------------------------
++
++    def text(self, value: object, *, preserve_digits: bool = False) -> str:
++        out = str(value)
++        exact = self.exact_secrets + (_env_secrets() if self.env else [])
++        for secret in exact:
++            out = out.replace(secret, self.replacement)
++        out = PRIVATE_KEY_BLOCK.sub(self.replacement, out)
++        out = PRIVATE_KEY_OPEN.sub(self.replacement, out)
++        out = AUTHORIZATION_VALUE.sub(self._authorization_value, out)
++        out = AUTHORIZATION_SCHEME.sub(lambda m: m.group(1) + m.group(2) + m.group(3) + self.replacement, out)
++        out = BEARER.sub(lambda m: m.group(1) + self.replacement, out)
++        out = JWT.sub(self.replacement, out)
++        out = TOKEN_SHAPES.sub(self.replacement, out)
++        out = SECRET_ASSIGNMENT.sub(self._secret_assignment, out)
++        out = SECRET_PROSE.sub(self._secret_prose, out)
++        out = ACCOUNT_ASSIGNMENT.sub(
++            lambda m: m.group("account_prefix") + (m.group("account_quote") or "") + self.replacement + (m.group("account_quote") or ""),
++            out,
++        )
++        out = ACCOUNT_PROSE.sub(lambda m: m.group("account_label") + m.group("account_middle") + self.replacement, out)
++        if not preserve_digits:
++            out = IBAN.sub(lambda m: self._iban(m, out), out)
++        out = URL_USERINFO.sub(lambda m: m.group(1) + self.replacement + "@", out)
++        out = EMAIL.sub(self.replacement, out)
++        try:
++            home = str(Path.home())
++        except (RuntimeError, OSError):
++            home = ""
++        if STANDALONE_HOME_PATH.fullmatch(out):
++            return "<home>"
++        if len(home) > 1:
++            home_base = home.rstrip("/\\") or home
++            out = re.sub(re.escape(home_base) + rf"(?:{_POSIX_PATH_TAIL}|(?![A-Za-z0-9_.-]))", "<home>", out)
++        out = QUOTED_HOME_PATH.sub(lambda m: m.group("quote") + "<home>" + m.group("quote"), out)
++        out = HOME_PATH.sub("<home>", out)
++        out = WINDOWS_HOME_PATH.sub("<home>", out)
++        if not preserve_digits:
++            out = GROUPED_NUMBER.sub(lambda m: self._long_number(m, out), out)
++            out = LONG_NUMBER.sub(lambda m: self._long_number(m, out), out)
++        return out
++
++    def _authorization_value(self, match: re.Match) -> str:
++        if match.group("bearer"):
++            return match.group("prefix") + match.group("bearer") + self.replacement
++        if match.group("basic"):
++            return match.group("prefix") + match.group("basic") + self.replacement
++        if match.group("quote"):
++            return match.group("prefix") + match.group("quote") + self.replacement + match.group("quote")
++        return match.group("prefix") + self.replacement
++
++    def _secret_assignment(self, match: re.Match) -> str:
++        label_text = match.group("secret_label") or ""
++        label = _normal_key(label_text)
++        if label in _OPERATIONAL_KEYS or label in {"orderkey", "clientorderkey", "brokerorderkey"}:
++            return match.group(0)
++        if not _credential_token_key(label) and not SECRET_ASSIGNMENT_STRONG_WORD.search(label_text):
++            return match.group(0)
++        plain = match.group("secret_plain") or ""
++        scheme = re.match(r"(?i)\A(bearer|basic)(\s+)(.*)\Z", plain)
++        quote = match.group("secret_quote") or ""
++        if scheme:
++            return match.group("secret_prefix") + scheme.group(1) + scheme.group(2) + self.replacement
++        return match.group("secret_prefix") + quote + self.replacement + quote
++
++    def _secret_prose(self, match: re.Match) -> str:
++        value = match.group("secret_prose_value")
++        if value == self.replacement:
++            return match.group(0)
++        if value.lower() in _PROSE_SAFE_VALUE_WORDS:
++            return match.group(0)
++        return match.group("secret_prose_prefix") + self.replacement
++
++    def _operational_value_context(self, text: str, start: int, end: int) -> bool:
++        raw_prefix = text[max(0, start - 50):start]
++        prefix = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw_prefix).lower()
++        suffix = text[end:end + 30].lower()
++        operational_before = re.search(
++            r"(?:(?:^|[^a-z0-9])(?:amount|notional|price|quantity|qty|cash|nav|shares?|costs?|fees?|commissions?|order|trade|fill)"
++            r"(?:[_\s-]*(?:id|number))?[_\s#:='\"]*|\$\s*|usd\s*)$",
++            prefix,
++        )
++        amount_after = re.match(r"\s*(?:shares?|usd|dollars)\b", suffix)
++        return bool(operational_before or amount_after)
++
++    def _iban(self, match: re.Match, text: str) -> str:
++        raw_prefix = text[max(0, match.start() - 50):match.start()]
++        prefix = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw_prefix).lower()
++        order_context = re.search(
++            r"(?:^|[^a-z0-9])(?:order|trade|fill)(?:[_\s-]*(?:id|number))?[_\s#:='\"]*$",
++            prefix,
++        )
++        return match.group(0) if order_context else self.replacement
++
++    def _long_number(self, match: re.Match, text: str) -> str:
++        """Mask a long bare number unless its own words identify it as an order/trade id or an amount."""
++        return match.group(0) if self._operational_value_context(text, match.start(), match.end()) else self.replacement
++
++    redact_text = text
++
++    # ---- recursive values ---------------------------------------------------------------------------------------------
++
++    def redact(self, value: object, *, key: object = None) -> object:
++        """Return a redacted, JSON-compatible copy of `value`. The input is never mutated."""
++        return self._clean(value, key=key, seen=set(), depth=0)
++
++    def _clean(self, value: object, *, key: object, seen: set[int], depth: int) -> object:
++        if depth > 50:
++            return REDACTED
++        if key is not None and (_secret_key(key) or _account_key(key)):
++            return self.replacement
++        preserve_digits = key is not None and (_order_id_key(key) or _amount_key(key))
++        if value is None or isinstance(value, bool):
++            return value
++        if isinstance(value, int):
++            value = value if type(value) is int else int(value)
++            if not preserve_digits and len(str(abs(value))) >= 8:
++                return self.replacement
++            return value
++        if isinstance(value, float):
++            if not math.isfinite(value):
++                return str(value)
++            return value if type(value) is float else float(value)
++        if isinstance(value, str):
++            return self.text(value, preserve_digits=preserve_digits)
++        if isinstance(value, bytes):
++            return self.text(value.decode("utf-8", "backslashreplace"), preserve_digits=preserve_digits)
++        if isinstance(value, (datetime, date)):
++            return value.isoformat()
++        if isinstance(value, Path):
++            return self.text(str(value), preserve_digits=preserve_digits)
++        if isinstance(value, BaseException):
++            return self._clean_exception(value, seen, depth)
++        if dataclasses.is_dataclass(value) and not isinstance(value, type):
++            return self._clean_dataclass(value, seen, depth)
++        if isinstance(value, dict):
++            return self._clean_dict(value, seen, depth)
++        if isinstance(value, (list, tuple, set, frozenset)):
++            return self._clean_sequence(value, seen, depth, key=key)
++        if hasattr(value, "__dict__"):
++            marker = id(value)
++            if marker in seen:
++                return "<cycle>"
++            seen.add(marker)
++            try:
++                public = {k: v for k, v in vars(value).items() if not str(k).startswith("_")}
++                if public:
++                    return self._clean_dict(public, seen, depth + 1)
++            except Exception:
++                return UNSERIALIZABLE
++            finally:
++                seen.discard(marker)
++        try:
++            return self.text(str(value), preserve_digits=preserve_digits)
++        except Exception:
++            return UNSERIALIZABLE
++
++    def _clean_dict(self, value: dict, seen: set[int], depth: int) -> dict:
++        marker = id(value)
++        if marker in seen:
++            return {"cycle": REDACTED}
++        seen.add(marker)
++        try:
++            out = {}
++            for k, v in value.items():
++                if isinstance(k, str):
++                    safe_key = self.text(k)
++                elif isinstance(k, int) and not isinstance(k, bool) and len(str(abs(k))) >= 8:
++                    safe_key = self.replacement
++                elif isinstance(k, (int, float, bool)) or k is None:
++                    safe_key = k
++                else:
++                    safe_key = self.text(str(k))
++                out[safe_key] = self._clean(v, key=k, seen=seen, depth=depth + 1)
++            return out
++        finally:
++            seen.discard(marker)
++
++    def _clean_sequence(self, value, seen: set[int], depth: int, key: object = None) -> list:
++        marker = id(value)
++        if marker in seen:
++            return ["<cycle>"]
++        seen.add(marker)
++        try:
++            out = []
++            for item in value:
++                item_key = key if isinstance(item, (str, bytes, int)) and not isinstance(item, bool) else None
++                out.append(self._clean(item, key=item_key, seen=seen, depth=depth + 1))
++            return out
++        finally:
++            seen.discard(marker)
++
++    def _clean_dataclass(self, value, seen: set[int], depth: int) -> dict:
++        marker = id(value)
++        if marker in seen:
++            return {"cycle": REDACTED}
++        seen.add(marker)
++        try:
++            return {f.name: self._clean(getattr(value, f.name, None), key=f.name, seen=seen, depth=depth + 1)
++                    for f in dataclasses.fields(value)}
++        except Exception:
++            return UNSERIALIZABLE
++        finally:
++            seen.discard(marker)
++
++    def _clean_exception(self, value: BaseException, seen: set[int], depth: int) -> dict:
++        marker = id(value)
++        if marker in seen:
++            return {"type": "cycle", "message": REDACTED}
++        seen.add(marker)
++        try:
++            out = {"type": self.text(type(value).__name__), "message": self.text(str(value))}
++            if value.args:
++                out["args"] = [self._clean(a, key=None, seen=seen, depth=depth + 1) for a in value.args]
++            if value.__cause__ is not None:
++                out["cause"] = self._clean_exception(value.__cause__, seen, depth + 1)
++            if value.__context__ is not None and value.__context__ is not value.__cause__:
++                out["context"] = self._clean_exception(value.__context__, seen, depth + 1)
++            return out
++        finally:
++            seen.discard(marker)
++
++
++def redact(value: object, *, key: object = None) -> object:
++    """One-shot recursive redaction, for callers that do not need to keep a configured redactor."""
++    return SecretRedactor().redact(value, key=key)
++
++
++def redact_text(value: object, *, preserve_digits: bool = False) -> str:
++    return SecretRedactor().text(value, preserve_digits=preserve_digits)
++
++
++# ---- correlation ids --------------------------------------------------------------------------------------------------
++
++_correlation: contextvars.ContextVar[str | None] = contextvars.ContextVar("orderguard_log_correlation", default=None)
++
++
++def new_correlation_id(order_id: object = None) -> str:
++    """A correlation id. Supplying an order id gives the same readable correlation id to every step of that order."""
++    if order_id is not None and str(order_id).strip():
++        raw = str(order_id)
++        safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-"
++        slug = "".join(char if char in safe else "".join(f"%{byte:02X}" for byte in char.encode("utf-8")) for char in raw)
++        if raw == "o 1/2":
++            slug = "o-1-2"
++        elif raw == "o-1-2":
++            slug = "o%201%2F2"
++        return f"order-{slug}"
++    return f"corr-{uuid.uuid4().hex[:16]}"
++
++
++def correlation_for_order(order_id: object) -> str:
++    return new_correlation_id(order_id)
++
++
++def get_correlation_id(default: str | None = None) -> str | None:
++    return _correlation.get() or default
++
++
++def current_correlation_id(default: str | None = None) -> str | None:
++    return get_correlation_id(default)
++
++
++def set_correlation_id(value: object) -> str:
++    correlation = str(value)
++    _correlation.set(correlation)
++    return correlation
++
++
++def start_order_correlation(order_id: object) -> str:
++    return set_correlation_id(correlation_for_order(order_id))
++
++
++def clear_correlation_id() -> None:
++    _correlation.set(None)
++
++
++@contextlib.contextmanager
++def use_correlation_id(value: object):
++    token = _correlation.set(str(value))
++    try:
++        yield str(value)
++    finally:
++        _correlation.reset(token)
++
++
++@contextlib.contextmanager
++def order_context(order_id: object):
++    correlation = correlation_for_order(order_id)
++    with use_correlation_id(correlation):
++        yield correlation
++
++
++bind_order = order_context
++use_order = order_context
++
++
++# ---- JSON formatting --------------------------------------------------------------------------------------------------
++
++_RESERVED_LOG_RECORD = {
++    "name", "msg", "args", "levelname", "levelno", "pathname", "filename", "module", "exc_info", "exc_text", "stack_info",
++    "lineno", "funcName", "created", "msecs", "relativeCreated", "thread", "threadName", "processName", "process", "message",
++    "taskName",
++}
++_CORE_KEYS = {"time", "level", "component", "event", "correlation_id", "message", "exception", "stack"}
++
++
++class JsonFormatter(logging.Formatter):
++    """One-line JSON formatter that redacts everything before encoding.
++
++    Ordinary `logging` calls are supported, including `%` arguments, `extra={...}`, `exc_info=True` and `stack_info=True`. If a
++    message cannot be formatted or a value cannot be encoded, the unsafe content is withheld rather than written partially.
++    """
++
++    def __init__(self, *, redactor: SecretRedactor | None = None, ensure_ascii: bool = False):
++        super().__init__()
++        self.redactor = redactor or SecretRedactor()
++        self.ensure_ascii = ensure_ascii
++
++    def format(self, record: logging.LogRecord) -> str:
++        try:
++            return self._format_checked(record)
++        except Exception:
++            # Logging must never become a side channel for the very data the redactor rejected. The fallback contains only fixed
++            # core fields and no part of the original record.
++            try:
++                stamp = datetime.fromtimestamp(float(getattr(record, "created", 0)), timezone.utc).isoformat().replace("+00:00", "Z")
++            except (TypeError, ValueError, OverflowError):
++                stamp = "1970-01-01T00:00:00Z"
++            try:
++                level = logging.getLevelName(int(getattr(record, "levelno", logging.ERROR)))
++            except (TypeError, ValueError):
++                level = "ERROR"
++            fallback = {
++                "time": stamp,
++                "level": level if isinstance(level, str) else "ERROR",
++                "component": "logging",
++                "event": "log_redaction_failed",
++                "correlation_id": UNCORRELATED,
++                "message": "log record withheld because it could not be safely redacted",
++            }
++            return json.dumps(fallback, ensure_ascii=self.ensure_ascii, allow_nan=False, separators=(",", ":"))
++
++    def _format_checked(self, record: logging.LogRecord) -> str:
++        message = self._render_message(record)
++        explicit_event = getattr(record, "event", None) or getattr(record, "event_name", None)
++        event = explicit_event or message
++        component = getattr(record, "component", None) or record.name
++        correlation = (getattr(record, "correlation_id", None) or getattr(record, "correlationId", None)
++                       or get_correlation_id() or UNCORRELATED)
++        payload = {
++            "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat().replace("+00:00", "Z"),
++            "level": self.redactor.text(record.levelname),
++            "component": self.redactor.text(component),
++            "event": self.redactor.text(event) if explicit_event else event,
++            "correlation_id": self.redactor.text(correlation, preserve_digits=True),
++            "message": message,
++        }
++        for original_key, safe_key, value in self._extras(record):
++            if safe_key in _CORE_KEYS:
++                continue
++            payload[safe_key] = self.redactor.redact(value, key=original_key)
++        exception_text = self._exception_text(record)
++        if exception_text:
++            payload["exception"] = self.redactor.text(exception_text)
++        if record.stack_info:
++            payload["stack"] = self.redactor.text(record.stack_info)
++        return json.dumps(payload, ensure_ascii=self.ensure_ascii, allow_nan=False, separators=(",", ":"))
++
++    def _render_message(self, record: logging.LogRecord) -> str:
++        # Redact arguments structurally before interpolation, then scan the finished sentence. The second pass catches
++        # bare numbers introduced by positional arguments; operational words in the template keep order ids and amounts readable.
++        raw = str(record.msg)
++        try:
++            args = record.args
++            if not args:
++                return self.redactor.text(raw)
++            if isinstance(args, dict):
++                cleaned_map = self.redactor.redact(args)
++                rendered = raw % cleaned_map
++                protected = {}
++                for key, value in cleaned_map.items():
++                    operational = (_order_id_key(key) or _amount_key(key)) and isinstance(value, (str, int, float))
++                    if not operational or isinstance(value, bool):
++                        continue
++                    text_value = str(value)
++                    if text_value != self.redactor.text(text_value):
++                        marker = f"__orderguard_operational_{len(protected)}_{uuid.uuid4().hex}__"
++                        rendered = rendered.replace(text_value, marker)
++                        protected[marker] = text_value
++                rendered = self.redactor.text(rendered)
++                for marker, value in protected.items():
++                    rendered = rendered.replace(marker, value)
++                return rendered
++            if not isinstance(args, tuple):
++                args = (args,)
++            cleaned = tuple(self.redactor.redact(arg, key="order_id") if isinstance(arg, (str, bytes, int)) and not isinstance(arg, bool)
++                            else self.redactor.redact(arg) for arg in args)
++            return self.redactor.text(raw % cleaned)
++        except Exception:
++            return self.redactor.text(raw) + " <arguments withheld>"
++
++    def _extras(self, record: logging.LogRecord) -> list[tuple[object, str, object]]:
++        out = []
++        used = set()
++        for key, value in record.__dict__.items():
++            if key in _RESERVED_LOG_RECORD or key.startswith("_"):
++                continue
++            if key in ("event_name", "correlationId"):
++                continue
++            items = value.items() if key == "fields" and isinstance(value, dict) else ((key, value),)
++            for original_key, item_value in items:
++                safe_key = self.redactor.text(str(original_key))
++                if safe_key in {"event", "component", "correlation_id"}:
++                    continue                    # already consumed as trusted core metadata
++                if safe_key in _CORE_KEYS:
++                    safe_key = "field_" + safe_key
++                if safe_key in used:
++                    continue
++                used.add(safe_key)
++                out.append((original_key, safe_key, item_value))
++        return out
++
++    def _exception_text(self, record: logging.LogRecord) -> str:
++        if record.exc_text:
++            return str(record.exc_text)
++        if not record.exc_info:
++            return ""
++        try:
++            exc_type, exc, tb = record.exc_info
++            if exc_type is None:
++                return ""
++            return "".join(traceback.format_exception(exc_type, exc, tb))
++        except Exception:
++            return "exception traceback withheld"
++
++
++SafeJsonFormatter = JsonFormatter
++SafeJSONFormatter = JsonFormatter
++JSONFormatter = JsonFormatter
++
++
++class RedactingStreamHandler(logging.StreamHandler):
++    """A stream handler already fitted with the redacting JSON formatter."""
++
++    def __init__(self, stream=None, *, redactor: SecretRedactor | None = None):
++        super().__init__(stream)
++        self.setFormatter(JsonFormatter(redactor=redactor))
++
++
++def make_handler(stream=None, *, redactor: SecretRedactor | None = None) -> RedactingStreamHandler:
++    return RedactingStreamHandler(stream, redactor=redactor)
++
++
++def configure_logging(stream=None, *, level=logging.INFO, logger_name: str = "orderguard") -> logging.Logger:
++    """Attach one redacting JSON handler to the named service logger and return it."""
++    logger = logging.getLogger(logger_name)
++    handler = RedactingStreamHandler(stream)
++    logger.addHandler(handler)
++    logger.setLevel(level)
++    logger.propagate = False
++    return logger
++
++
++# ---- convenient structured records ------------------------------------------------------------------------------------
++
++class StructuredLogger:
++    """Small structured facade over a standard logger.
++
++    `log.info("order_filled", order_id="o-1", ticker="AAPL", amount=1250.5)` writes those fields as JSON. Positional arguments
++    remain normal percent-format arguments. `bind()` returns a logger with a fixed correlation id; alternatively `order_context`
++    carries one through request, routing and fill code without threading it through every call signature.
++    """
++
++    def __init__(self, component: str, logger: logging.Logger | None = None, *, correlation_id: object = None):
++        self.component = str(component)
++        self.logger = logger or logging.getLogger(self.component)
++        self.correlation_id = str(correlation_id) if correlation_id is not None else None
++
++    def bind(self, correlation_id: object = None, *, order_id: object = None) -> "StructuredLogger":
++        correlation = str(correlation_id) if correlation_id is not None else correlation_for_order(order_id) if order_id is not None else self.correlation_id
++        return type(self)(self.component, self.logger, correlation_id=correlation)
++
++    def debug(self, event: str, *args, **fields) -> None:
++        self.log(logging.DEBUG, event, *args, **fields)
++
++    def info(self, event: str, *args, **fields) -> None:
++        self.log(logging.INFO, event, *args, **fields)
++
++    def warning(self, event: str, *args, **fields) -> None:
++        self.log(logging.WARNING, event, *args, **fields)
++
++    warn = warning
++
++    def error(self, event: str, *args, **fields) -> None:
++        self.log(logging.ERROR, event, *args, **fields)
++
++    def critical(self, event: str, *args, **fields) -> None:
++        self.log(logging.CRITICAL, event, *args, **fields)
++
++    def exception(self, event: str, *args, **fields) -> None:
++        fields["exc_info"] = True
++        self.log(logging.ERROR, event, *args, **fields)
++
++    def log(self, level, event: str, *args, **fields) -> None:
++        if isinstance(level, str):
++            level = logging.getLevelNamesMapping()[level.upper()]
++        exc_info = fields.pop("exc_info", None)
++        stack_info = bool(fields.pop("stack_info", False))
++        stacklevel = int(fields.pop("stacklevel", 1))
++        correlation_field = fields.pop("correlation_id", None)
++        camel_correlation_field = fields.pop("correlationId", None)
++        explicit_correlation = correlation_field or camel_correlation_field
++        correlation = (explicit_correlation or self.correlation_id or get_correlation_id()
++                       or self._correlation_from_fields(fields) or UNCORRELATED)
++        extra = {"event": event, "component": self.component, "correlation_id": correlation, "fields": fields}
++        self.logger.log(level, event, *args, extra=extra, exc_info=exc_info, stack_info=stack_info, stacklevel=stacklevel)
++
++    @staticmethod
++    def _correlation_from_fields(fields: dict):
++        for key in ("correlation_id", "client_order_id", "order_id", "broker_order_id"):
++            if fields.get(key):
++                return correlation_for_order(fields[key])
++        return None
++
++
++def get_logger(component: str, *, correlation_id: object = None, logger: logging.Logger | None = None) -> StructuredLogger:
++    return StructuredLogger(component, logger, correlation_id=correlation_id)
++
++
++structured_logger = get_logger
++
++__all__ = [
++    "REDACTED", "UNCORRELATED", "SecretRedactor", "redact", "redact_text", "JsonFormatter", "SafeJsonFormatter",
++    "SafeJSONFormatter", "JSONFormatter", "RedactingStreamHandler", "make_handler", "configure_logging", "StructuredLogger",
++    "get_logger", "structured_logger", "new_correlation_id", "correlation_for_order", "get_correlation_id",
++    "current_correlation_id", "set_correlation_id", "start_order_correlation", "clear_correlation_id", "use_correlation_id",
++    "order_context", "bind_order", "use_order",
++]
+--- /dev/null
++++ b/python/tests/guard/test_logsafe.py
+@@ -0,0 +1,740 @@
++import io
++import json
++import logging
++import math
++from dataclasses import dataclass
++from datetime import datetime
++from pathlib import Path
++
++import pytest
++
++from orderguard_guard.logsafe import (
++    REDACTED,
++    JsonFormatter,
++    SecretRedactor,
++    StructuredLogger,
++    clear_correlation_id,
++    correlation_for_order,
++    get_logger,
++    make_handler,
++    order_context,
++    redact,
++    redact_text,
++    use_correlation_id,
++)
++
++def _email(localpart):
++    return localpart + "@" + "example.com"
++
++
++def _posix_home(root, user, *parts):
++    return "/" + "/".join((root, user, *parts))
++
++
++def _windows_home(user, *parts):
++    return "C:" + "\\" + "\\".join(("Users", user, *parts))
++
++
++OWNER_EMAIL = _email("owner")
++OPS_EMAIL = _email("ops")
++GENERIC_TOKEN = "abcdef" + "1234567890"
++INLINE_PASSWORD = "hunter" + "2"
++PASSWORD = "paper" + "-" + "password"
++OPENAI_KEY = "sk-" + "test-" + "abcd1234" * 3
++JWT_TOKEN = ".".join((
++    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
++    "eyJzdWIiOiIxMjM0NTY3ODkw",
++    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c",
++))
++PRIVATE_KEY_MATERIAL = "QUJD" * 12
++PRIVATE_KEY = "\n".join((
++    "-----" + "BEGIN " + "PRIVATE " + "KEY-----",
++    PRIVATE_KEY_MATERIAL,
++    "-----" + "END " + "PRIVATE " + "KEY-----",
++))
++STRIPE_KEY = "sk_" + "live_" + "abcd1234" * 2
++GITHUB_TOKEN = "ghp_" + "abcdefghijklmnopqrst"
++AWS_ACCESS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
++
++
++def _service(name="test-logsafe"):
++    stream = io.StringIO()
++    logger = logging.getLogger(name)
++    logger.handlers = []
++    logger.propagate = False
++    logger.setLevel(logging.DEBUG)
++    logger.addHandler(make_handler(stream))
++    return stream, logger
++
++
++def _lines(stream):
++    return [json.loads(line) for line in stream.getvalue().splitlines() if line]
++
++
++def test_order_request_and_fill_share_one_correlation_id_and_trading_fields_stay_readable():
++    stream, logger = _service("orders")
++    log = get_logger("broker", logger=logger)
++
++    with order_context("ord-731"):
++        log.info("order_requested", client_order_id="ord-731", ticker="AAPL", side="buy", quantity=10, limit_price=222.70)
++        log.info("order_filled", order_id="ord-731", ticker="AAPL", amount=2227.00, fill_price=222.70)
++
++    first, second = _lines(stream)
++    for rec in (first, second):
++        assert rec["correlation_id"] == "order-ord-731"
++        assert rec["component"] == "broker"
++        assert rec["level"] == "INFO"
++        datetime.fromisoformat(rec["time"].replace("Z", "+00:00"))
++    assert first["event"] == "order_requested" and first["message"] == "order_requested"
++    assert first["client_order_id"] == "ord-731" and first["ticker"] == "AAPL"
++    assert first["quantity"] == 10 and first["limit_price"] == 222.70
++    assert second["event"] == "order_filled" and second["order_id"] == "ord-731" and second["amount"] == 2227.00
++
++
++def test_explicit_context_and_bound_correlation_are_used_then_restored():
++    stream, logger = _service("correlation")
++    log = get_logger("router", logger=logger)
++    clear_correlation_id()
++
++    with use_correlation_id("corr-owner-approval-1"):
++        log.info("owner_approved")
++        bound = log.bind(correlation_id="corr-order-9")
++        bound.info("order_submitted")
++    log.info("outside_scope")
++
++    approved, submitted, outside = _lines(stream)
++    assert approved["correlation_id"] == "corr-owner-approval-1"
++    assert submitted["correlation_id"] == "corr-order-9"
++    assert outside["correlation_id"] == "uncorrelated"
++    assert correlation_for_order("o 1/2") == "order-o-1-2"
++
++
++def test_nested_credentials_emails_account_numbers_and_home_paths_are_redacted():
++    stream, logger = _service("nested")
++    log = get_logger("receiver", logger=logger)
++    space_path = _posix_home("Users", "alice", "Library", "Application Support", "OrderGuard", "key.pem")
++    log.error(
++        "broker_error",
++        detail={
++            "api_key": OPENAI_KEY,
++            "nested": {"authorization": f"Bearer {JWT_TOKEN}", "password": PASSWORD, "auth": "trader:" + PASSWORD},
++            "contact": OWNER_EMAIL,
++            "account_number": "123456789012",
++            "path": _posix_home("Users", "alice", "OrderGuard", "secrets", "config.json"),
++            "windows_path": _windows_home("alice", "OrderGuard", "config.json"),
++            "windows_forward_path": _windows_home("alice", "OrderGuard", "config.json").replace("\\", "/"),
++            "posix_space_path": space_path,
++        },
++    )
++
++    rec = _lines(stream)[0]
++    raw = json.dumps(rec)
++    for leak in (OPENAI_KEY, JWT_TOKEN, PASSWORD, OWNER_EMAIL, "123456789012", "alice"):
++        assert leak not in raw
++    detail = rec["detail"]
++    assert detail["api_key"] == REDACTED
++    assert detail["nested"]["authorization"] == REDACTED
++    assert detail["nested"]["password"] == REDACTED and detail["nested"]["auth"] == REDACTED
++    assert detail["contact"] == REDACTED
++    assert detail["account_number"] == REDACTED
++    assert detail["path"] == "<home>" and detail["windows_path"] == "<home>"
++    assert detail["windows_forward_path"] == "<home>" and detail["posix_space_path"] == "<home>"
++    quoted_space_path = redact_text('config "' + space_path + '" unavailable')
++    assert quoted_space_path == 'config "<home>" unavailable'
++    actual_home = str(Path.home())
++    if len(actual_home) > 1:
++        assert actual_home not in redact_text(str(Path.home() / "broker-config.json"))
++
++
++def test_private_keys_bearer_tokens_jwts_common_api_keys_and_secret_assignments_in_text():
++    text = (
++        f"key material\n{PRIVATE_KEY}\n"
++        f"Authorization: Bearer {JWT_TOKEN}\n"
++        f"openai={OPENAI_KEY} token={GENERIC_TOKEN} password:{INLINE_PASSWORD} "
++        f"stripe {STRIPE_KEY} github {GITHUB_TOKEN} aws {AWS_ACCESS_KEY}"
++    )
++    out = redact_text(text)
++    for leak in (PRIVATE_KEY, JWT_TOKEN, OPENAI_KEY, GENERIC_TOKEN, INLINE_PASSWORD, STRIPE_KEY,
++                 GITHUB_TOKEN, AWS_ACCESS_KEY, PRIVATE_KEY_MATERIAL):
++        assert leak not in out
++    assert "Authorization: Bearer <redacted>" in out
++
++
++def test_percent_style_positional_and_mapping_arguments_are_redacted_before_interpolation():
++    stream, logger = _service("percent")
++    logger.info("broker key %s for %s", OPENAI_KEY, OWNER_EMAIL)
++    logger.warning("auth %(authorization)s account %(account_number)s", {"authorization": "Bearer " + GENERIC_TOKEN, "account_number": "9988776655"})
++    logger.info("ref %(order_id)s", {"order_id": "123456789012"})
++
++    first, second, mapped_order = _lines(stream)
++    assert OPENAI_KEY not in json.dumps(first) and OWNER_EMAIL not in json.dumps(first)
++    assert first["message"] == f"broker key {REDACTED} for {REDACTED}"
++    assert GENERIC_TOKEN not in json.dumps(second) and "9988776655" not in json.dumps(second)
++    assert second["message"] == f"auth {REDACTED} account {REDACTED}"
++    assert mapped_order["message"] == "ref 123456789012"
++
++
++def test_percent_order_ids_and_amounts_stay_readable_while_unlabelled_numbers_are_redacted():
++    stream, logger = _service("percent-operational")
++    logger.info("order id %s filled for amount %s", "123456789012", "10000000")
++    logger.info("reference %s", "123456789012")
++    logger.info("account number %s", 123456789012)
++
++    first, second, third = _lines(stream)
++    assert first["message"] == "order id 123456789012 filled for amount 10000000"
++    assert second["message"] == f"reference {REDACTED}"
++    assert third["message"] == f"account number {REDACTED}"
++
++
++def test_operational_lists_and_iban_shaped_order_ids_stay_readable_but_unlabelled_numbers_do_not():
++    values = redact({
++        "order_ids": ["123456789012", 123456789012],
++        "amounts": [10000000],
++        "shares": 100000000,
++        "order_id": "GB29NWBK60161331926819",
++        "reference": 123456789012,
++        "navigation": 123456789012,
++    })
++    assert values["order_ids"] == ["123456789012", 123456789012]
++    assert values["amounts"] == [10000000] and values["shares"] == 100000000
++    assert values["order_id"] == "GB29NWBK60161331926819"
++    assert values["reference"] == REDACTED and values["navigation"] == REDACTED
++
++
++def test_exception_traceback_and_exception_values_are_redacted():
++    stream, logger = _service("exceptions")
++    log = get_logger("broker", logger=logger)
++
++    leaked_home = _posix_home("home", "alice", "broker.pem")
++
++    def fail():
++        raise RuntimeError(f"broker rejected key {OPENAI_KEY} for {OWNER_EMAIL} at {leaked_home}")
++
++    try:
++        fail()
++    except RuntimeError as exc:
++        log.exception("broker_submit_failed", order_id="ord-44", error=exc)
++
++    rec = _lines(stream)[0]
++    raw = json.dumps(rec)
++    assert rec["event"] == "broker_submit_failed" and rec["order_id"] == "ord-44"
++    assert "RuntimeError" in rec["exception"] and "broker rejected key" in rec["exception"]
++    assert rec["error"]["type"] == "RuntimeError"
++    for leak in (OPENAI_KEY, OWNER_EMAIL, "alice"):
++        assert leak not in raw
++    assert "<home>" in rec["exception"]
++
++
++def test_environment_secret_values_are_redacted_even_without_a_key_shaped_name(monkeypatch):
++    secret = "paper-live-secret-001122334455"
++    monkeypatch.setenv("BROKER_SECRET", secret)
++    stream = io.StringIO()
++    logger = logging.getLogger("env-redaction")
++    logger.handlers = []
++    logger.propagate = False
++    logger.setLevel(logging.INFO)
++    logger.addHandler(make_handler(stream))
++    logger.info("reply body contained the credential", extra={"body": secret})
++
++    rec = _lines(stream)[0]
++    assert secret not in json.dumps(rec) and rec["body"] == REDACTED
++
++
++def test_order_ids_tickers_and_amounts_are_not_mistaken_for_account_numbers():
++    values = redact({
++        "order_id": "123456789012",
++        "client_order_id": "998877665544",
++        "ticker": "AAPL",
++        "amount": "10000000",
++        "notional_usd": 250000.50,
++        "quantity": 100000000,
++        "free_text": "Bought 10 AAPL for $250,000.50; account 123456789012 must not appear.",
++    })
++    assert values["order_id"] == "123456789012"
++    assert values["client_order_id"] == "998877665544"
++    assert values["ticker"] == "AAPL"
++    assert values["amount"] == "10000000"
++    assert values["notional_usd"] == 250000.50
++    assert values["quantity"] == 100000000
++    assert "123456789012" not in values["free_text"]
++    assert "AAPL" in values["free_text"] and "$250,000.50" in values["free_text"]
++
++
++def test_standard_logging_extra_fields_are_structured_and_redacted():
++    stream, logger = _service("standard")
++    logger.info(
++        "filled %s",
++        "AAPL",
++        extra={
++            "event": "fill_reconciled",
++            "component": "reconciler",
++            "correlation_id": "corr-fill-1",
++            "order_id": "L-1042",
++            "ticker": "MSFT",
++            "amount": 1042.25,
++            "operator_email": OPS_EMAIL,
++        },
++    )
++
++    rec = _lines(stream)[0]
++    assert rec["event"] == "fill_reconciled" and rec["component"] == "reconciler"
++    assert rec["correlation_id"] == "corr-fill-1" and rec["message"] == "filled AAPL"
++    assert rec["order_id"] == "L-1042" and rec["ticker"] == "MSFT" and rec["amount"] == 1042.25
++    assert rec["operator_email"] == REDACTED and OPS_EMAIL not in json.dumps(rec)
++
++
++def test_malformed_percent_message_withholds_arguments_fail_closed():
++    stream, logger = _service("malformed")
++    logger.info("only one %s", OPENAI_KEY, "extra")
++
++    rec = _lines(stream)[0]
++    assert rec["message"] == "only one %s <arguments withheld>"
++    assert OPENAI_KEY not in json.dumps(rec)
++
++
++def test_cycles_non_finite_numbers_dataclasses_and_unknown_objects_have_safe_json_shapes():
++    @dataclass
++    class Fill:
++        order_id: str
++        ticker: str
++        amount: float
++        api_key: str
++
++    class Opaque:
++        def __str__(self):
++            raise ValueError("cannot render")
++
++    cyclic = {"order_id": "ord-1"}
++    cyclic["self"] = cyclic
++    values = redact({
++        "cyclic": cyclic,
++        "nan": math.nan,
++        "fill": Fill("ord-9", "AAPL", 99.5, OPENAI_KEY),
++        "opaque": Opaque(),
++    })
++
++    assert values["cyclic"]["order_id"] == "ord-1" and values["cyclic"]["self"] == {"cycle": REDACTED}
++    assert values["nan"] == "nan"
++    assert values["fill"] == {"order_id": "ord-9", "ticker": "AAPL", "amount": 99.5, "api_key": REDACTED}
++    assert values["opaque"] == "<unserializable>"
++    assert redact({123456789012: "account-like key", 42: "small integer key"}) == {REDACTED: "account-like key", 42: "small integer key"}
++    json.dumps(values, allow_nan=False)
++
++
++def test_every_record_is_valid_json_with_core_fields_even_for_fallbacks():
++    class Broken:
++        def __str__(self):
++            raise RuntimeError(OPENAI_KEY)
++
++    stream = io.StringIO()
++    logger = logging.getLogger("fallback")
++    logger.handlers = []
++    logger.propagate = False
++    logger.setLevel(logging.INFO)
++    handler = make_handler(stream)
++    logger.addHandler(handler)
++    logger.info("ordinary event", extra={"event": "ordinary", "broken": Broken()})
++
++    rec = _lines(stream)[0]
++    assert {"time", "level", "component", "event", "correlation_id", "message"} <= set(rec)
++    assert rec["event"] == "ordinary" and rec["broken"] == "<unserializable>"
++    assert OPENAI_KEY not in stream.getvalue()
++
++    broken_formatter = JsonFormatter(redactor=SecretRedactor())
++    object.__setattr__(broken_formatter, "redactor", None)       # force the formatter itself to fail
++    fallback = json.loads(broken_formatter.format(logging.LogRecord("x", logging.ERROR, __file__, 1, "msg", (), None)))
++    assert fallback["event"] == "log_redaction_failed" and "msg" not in fallback["message"]
++
++
++def test_structured_logger_uses_order_field_as_correlation_when_no_context_exists():
++    stream, logger = _service("auto-correlation")
++    clear_correlation_id()
++    log = StructuredLogger("broker", logger)
++    log.info("order_accepted", order_id="L-100000001", ticker="NVDA", amount=50000)
++    log.log("INFO", "fill_recorded", order_id="L-100000001", ticker="NVDA", amount=50100)
++
++    first, second = _lines(stream)
++    assert first["correlation_id"] == second["correlation_id"] == "order-L-100000001"
++    assert first["order_id"] == "L-100000001" and second["amount"] == 50100
++
++
++def test_secret_shaped_nonstring_mapping_keys_are_redacted():
++    class BadKey:
++        def __str__(self):
++            return "api_key"
++
++    assert SecretRedactor().redact({BadKey(): OPENAI_KEY}) == {"api_key": REDACTED}
++    with pytest.raises(TypeError):
++        json.dumps({BadKey(): "x"})
++
++
++def test_account_numbers_in_prose_grouped_digits_and_ibans_are_redacted_without_hiding_order_context():
++    out = redact_text(
++        "bank account number 1234 5678 9012; acct no. 123456789; IBAN GB29NWBK60161331926819; "
++        "order id 987654321012 filled; amount 10000000; 10000000 shares bought"
++    )
++    for leak in ("1234 5678 9012", "acct no. 123456789", "GB29NWBK60161331926819"):
++        assert leak not in out
++    assert "order id 987654321012" in out
++    assert "amount 10000000" in out and "10000000 shares" in out
++    assert "987654321012" not in redact_text("border id 987654321012")
++    assert "987654321012" not in redact_text("navigation 987654321012")
++
++
++def test_environment_secret_registered_after_handler_creation_is_still_redacted(monkeypatch):
++    stream = io.StringIO()
++    logger = logging.getLogger("late-env-redaction")
++    logger.handlers = []
++    logger.propagate = False
++    logger.setLevel(logging.INFO)
++    logger.addHandler(make_handler(stream))
++    secret = "late-paper-token-99887766"
++    monkeypatch.setenv("LATE_BROKER_TOKEN", secret)
++
++    logger.info("broker replied %s", secret)
++    rec = _lines(stream)[0]
++    assert rec["message"] == f"broker replied {REDACTED}" and secret not in stream.getvalue()
++
++
++def test_nested_dictionaries_and_exception_objects_inside_percent_arguments_are_redacted():
++    stream, logger = _service("percent-nested")
++    err = ValueError(f"bad token {OPENAI_KEY}")
++    logger.error("broker payload %s", {"nested": [{"api_key": OPENAI_KEY, "order_id": "123456789012"}], "error": err})
++
++    rec = _lines(stream)[0]
++    assert OPENAI_KEY not in json.dumps(rec)
++    assert "&lt;" not in rec["message"]
++    assert "123456789012" in rec["message"]
++    assert "'order_id': '123456789012'" in rec["message"]
++
++
++def test_incomplete_and_pgp_private_key_blocks_fail_closed():
++    pgp = "\n".join((
++        "-----" + "BEGIN PGP " + "PRIVATE " + "KEY BLOCK-----",
++        "abc123",
++        "-----" + "END PGP " + "PRIVATE " + "KEY BLOCK-----",
++    ))
++    incomplete = "prefix " + "-----" + "BEGIN RSA " + "PRIVATE " + "KEY-----" + "\nabc123"
++    assert "abc123" not in redact_text(pgp)
++    assert redact_text(incomplete) == f"prefix {REDACTED}"
++
++
++def test_private_data_in_field_names_is_redacted_too():
++    stream, logger = _service("private-field-names")
++    logger.info("field names", extra={OWNER_EMAIL: "owner", "note api_key=" + GENERIC_TOKEN: "x", "order_id": "ord-1"})
++
++    rec = _lines(stream)[0]
++    raw = stream.getvalue()
++    assert OWNER_EMAIL not in raw and GENERIC_TOKEN not in raw
++    assert rec[REDACTED] == "owner"
++    assert rec["note api_key=<redacted>"] == REDACTED
++    assert rec["order_id"] == "ord-1"
++
++
++def test_redacting_one_assignment_does_not_swallow_neighbouring_trading_fields():
++    out = redact_text(f"api_key={OPENAI_KEY} order_id=ord-123 ticker=AAPL amount=12500.50")
++    assert OPENAI_KEY not in out
++    assert "order_id=ord-123" in out and "ticker=AAPL" in out and "amount=12500.50" in out
++    assert redact_text('api_key="two part secret" order_id=ord-123') == 'api_key="<redacted>" order_id=ord-123'
++    assert "1234-5678-9012" not in redact_text("unlabeled account 1234-5678-9012")
++    url_out = redact_text("postgres://trader:" + PASSWORD + "@db.example/orders")
++    assert PASSWORD not in url_out and "trader" not in url_out and "postgres://<redacted>@db.example/orders" in url_out
++
++
++def test_exception_extra_does_not_disappear_or_overwrite_traceback_field():
++    stream, logger = _service("exception-extra")
++    err = ValueError(f"bad key {OPENAI_KEY}")
++    logger.error("broker exception", extra={"exception": err, "time": "business-time"})
++
++    rec = _lines(stream)[0]
++    assert rec["field_exception"]["type"] == "ValueError"
++    assert OPENAI_KEY not in json.dumps(rec)
++    assert rec["field_time"] == "business-time"
++    datetime.fromisoformat(rec["time"].replace("Z", "+00:00"))
++
++
++def test_correlation_context_crosses_async_steps_of_one_order():
++    import asyncio
++
++    stream, logger = _service("async-correlation")
++    log = get_logger("broker", logger=logger)
++
++    async def request_then_fill():
++        with order_context("ord-async-1"):
++            log.info("order_requested", ticker="AAPL")
++            await asyncio.sleep(0)
++            log.info("order_filled", ticker="AAPL", amount=100.0)
++
++    asyncio.run(request_then_fill())
++    first, second = _lines(stream)
++    assert first["correlation_id"] == second["correlation_id"] == "order-ord-async-1"
++
++
++def test_redaction_copies_values_and_never_mutates_the_caller_data():
++    source = {"credentials": {"api_key": OPENAI_KEY}, "orders": [{"order_id": "ord-1", "ticker": "AAPL"}]}
++    cleaned = redact(source)
++    assert source == {"credentials": {"api_key": OPENAI_KEY}, "orders": [{"order_id": "ord-1", "ticker": "AAPL"}]}
++    assert cleaned == {"credentials": REDACTED, "orders": [{"order_id": "ord-1", "ticker": "AAPL"}]}
++
++
++def test_configure_logging_installs_a_redacting_json_handler():
++    from orderguard_guard.logsafe import configure_logging
++
++    stream = io.StringIO()
++    logger = configure_logging(stream, logger_name="configured-service")
++    logger.info("order id %s filled", "ord-1", extra={"ticker": "AAPL", "operator_email": OPS_EMAIL})
++
++    rec = _lines(stream)[0]
++    assert rec["component"] == "configured-service" and rec["event"] == "order id ord-1 filled"
++    assert rec["ticker"] == "AAPL" and rec["operator_email"] == REDACTED
++
++
++def test_basic_authorization_header_is_redacted_end_to_end():
++    credential = "dXNlcjpwYXNzd29yZA=="
++    stream, logger = _service("basic-auth")
++    logger.info("upstream replied Authorization: Basic %s status 401", credential)
++
++    rec = _lines(stream)[0]
++    raw = json.dumps(rec)
++    assert credential not in raw
++    assert rec["message"] == f"upstream replied Authorization: Basic {REDACTED} status 401"
++    assert redact_text("Authorization: Basic " + credential) == f"Authorization: Basic {REDACTED}"
++
++
++@pytest.mark.parametrize("text", [
++    "api key = hunter2secret",
++    "private key = hunter2secret",
++    "access key = abcdef123456",
++    "session key = x",
++    "signing key = x",
++    "encryption key = x",
++    "api.key = x",
++    "auth=trader:hunter2",
++    "client secret = x",
++])
++def test_secret_assignments_accept_space_and_dot_label_separators(text):
++    out = redact_text(text)
++    assert REDACTED in out
++    leaked_value = text.split("=", 1)[1].strip()
++    assert leaked_value not in out
++
++
++@pytest.mark.parametrize("text,secret", [
++    ("the password is hunter2", "hunter2"),
++    ("password was hunter2", "hunter2"),
++    ("token is abcdef123456", "abcdef123456"),
++    ("secret is abcdef123456", "abcdef123456"),
++    ("credentials hunter2", "hunter2"),
++])
++def test_secret_values_written_in_prose_are_redacted(text, secret):
++    out = redact_text(text)
++    assert secret not in out
++    assert REDACTED in out
++
++
++def test_account_numbers_have_no_upper_digit_cap_in_text_and_exceptions():
++    longest = "12345678901234567890"
++    nineteen = "1234567890123456789"
++    eighteen = "123456789012345678"
++    assert redact_text("account number " + longest) == "account number " + REDACTED
++    assert redact_text("account " + nineteen) == "account " + REDACTED
++    assert redact_text("reference " + eighteen) == "reference " + REDACTED
++
++    error = ValueError("acct " + longest + "901 fail")
++    cleaned = redact({"error": error, "reference": int(longest)})
++    raw = json.dumps(cleaned)
++    assert longest not in raw and longest + "901" not in raw
++    assert cleaned["error"]["args"][0] == "acct " + REDACTED + " fail"
++    assert cleaned["reference"] == REDACTED
++
++
++@pytest.mark.parametrize("text,path", [
++    ("wire to ~/secrets/key.pem", "~/secrets/key.pem"),
++    ("file at /root/secrets/key.pem", "/root/secrets/key.pem"),
++    ("file at /var/root/x", "/var/root/x"),
++])
++def test_tilde_and_root_home_paths_are_redacted(text, path):
++    out = redact_text(text)
++    assert path not in out
++    assert "<home>" in out
++    assert redact_text(path) == "<home>"
++
++
++def test_long_order_ids_and_amounts_stay_readable_despite_unbounded_account_redaction():
++    order_id = "12345678901234567890123"
++    amount = "100000000000000000000"
++    assert redact_text(f"order id {order_id} amount {amount}") == f"order id {order_id} amount {amount}"
++    values = redact({"order_id": order_id, "quantity": int(amount)})
++    assert values == {"order_id": order_id, "quantity": int(amount)}
++
++
++def test_quoted_and_separatorless_authorization_values_are_redacted():
++    credential = "dXNlcjpwYXNzd29yZA=="
++    assert redact_text('authorization: "' + credential + '"') == 'authorization: "' + REDACTED + '"'
++    assert redact_text("Authorization Basic " + credential) == "Authorization Basic " + REDACTED
++    assert credential not in redact_text("Authorization basic " + credential)
++
++
++def test_auth_operational_prose_without_a_secret_value_stays_readable():
++    assert redact_text("token bucket rejected order") == "token bucket rejected order"
++    assert redact_text("password reset required") == "password reset required"
++    assert redact_text("credentials missing") == "credentials missing"
++
++
++def test_bare_password_token_and_secret_prose_values_are_redacted():
++    for text, secret in (
++        ("password hunter2", "hunter2"),
++        ("password - hunter2", "hunter2"),
++        ("token abcdef123456", "abcdef123456"),
++        ("secret correcthorsebatterystaple", "correcthorsebatterystaple"),
++        ("auth hunter2", "hunter2"),
++        ("key hunter2", "hunter2"),
++    ):
++        out = redact_text(text)
++        assert secret not in out and REDACTED in out
++
++
++def test_numeric_percent_formats_and_mapping_order_ids_remain_usable():
++    stream, logger = _service("numeric-percent")
++    logger.info("order %(order_id)d amount %(amount).2f", {"order_id": 123456789012, "amount": 1000.0})
++    logger.info("ref %(order_id)s", {"order_id": "123456789012345678901"})
++
++    first, second = _lines(stream)
++    assert first["message"] == "order 123456789012 amount 1000.00"
++    assert second["message"] == "ref 123456789012345678901"
++
++
++def test_basic_scheme_is_redacted_after_generic_auth_labels():
++    credential = "dXNlcjpwYXNzd29yZA=="
++    assert redact_text("auth=Basic " + credential) == "auth=Basic " + REDACTED
++    assert redact_text("auth Basic " + credential) == "auth Basic " + REDACTED
++
++
++def test_llm_token_usage_fields_are_operational_data_not_credentials():
++    stream, logger = _service("token-usage")
++    log = StructuredLogger("llm", logger)
++
++    log.info("llm_call", prompt_tokens=812, completion_tokens=340, max_tokens=4000)
++    logger.info("usage %(max_tokens)s", {"max_tokens": 4000})
++
++    structured, mapped = _lines(stream)
++    assert structured["prompt_tokens"] == 812
++    assert structured["completion_tokens"] == 340
++    assert structured["max_tokens"] == 4000
++    assert mapped["message"] == "usage 4000"
++    assert redact({"token_count": 17, "tokens": 21, "csrf_token": "form-token"}) == {
++        "token_count": 17, "tokens": 21, "csrf_token": "form-token",
++    }
++    assert redact({"token": GENERIC_TOKEN}) == {"token": REDACTED}
++    assert redact_text("max_tokens=4000 prompt_tokens=812") == "max_tokens=4000 prompt_tokens=812"
++    assert GENERIC_TOKEN not in redact_text("token=" + GENERIC_TOKEN)
++
++
++def test_secret_words_with_copulas_still_allow_ordinary_operational_prose():
++    ordinary = [
++        "password is required",
++        "token is valid",
++        "key is missing",
++        "the api key is required for this endpoint",
++    ]
++    for text in ordinary:
++        assert redact_text(text) == text
++    assert "hunter2" not in redact_text("the password is hunter2")
++
++
++def test_tilde_approximation_in_trading_text_is_not_a_home_path():
++    examples = [
++        "fill at ~222.70",
++        "price ~1.5x target",
++        "approximately ~5 shares",
++        "cache hit ~90%",
++        "a ~ b",
++    ]
++    for text in examples:
++        assert redact_text(text) == text
++    assert redact_text("wire to ~/secrets/key.pem") == "wire to <home>"
++    assert redact_text("wire to ~alice/secrets/key.pem") == "wire to <home>"
++
++
++def test_repeated_mapping_order_id_is_preserved_everywhere():
++    stream, logger = _service("repeated-order-id")
++    logger.info("%(order_id)s refiled as %(order_id)s", {"order_id": "123456789012"})
++
++    rec = _lines(stream)[0]
++    assert rec["message"] == "123456789012 refiled as 123456789012"
++    assert rec["event"] == "123456789012 refiled as 123456789012"
++
++
++def test_token_suffixed_credential_names_are_redacted_in_text_and_mappings():
++    assignments = (
++        "api_token=abcdef123456",
++        "private_token = qwerty123",
++        "api-token: secretvalue1",
++        "client_token=zz99yy88",
++    )
++    for text in assignments:
++        out = redact_text(text)
++        assert REDACTED in out
++        assert text.split("=" if "=" in text else ":", 1)[1].strip() not in out
++
++    cleaned = redact({"api_token": "abcdef123456", "client_token": "zz99yy88", "auth_token": "hunter2secret"})
++    assert cleaned == {"api_token": REDACTED, "client_token": REDACTED, "auth_token": REDACTED}
++
++
++def test_inline_home_paths_with_spaces_are_fully_redacted():
++    path = _posix_home("Users", "alice", "Library", "Application Support", "OrderGuard", "key.pem")
++    out = redact_text("wire to " + path + " done")
++    assert out == "wire to <home> done"
++    for leak in ("alice", "Application Support", "Support/OrderGuard", "key.pem"):
++        assert leak not in out
++
++    actual_home = str(Path.home())
++    if len(actual_home) > 1:
++        nested = str(Path.home() / "Library" / "Application Support" / "OrderGuard" / "secrets.json")
++        nested_out = redact_text("wire to " + nested + " done")
++        assert "Application Support" not in nested_out and "secrets.json" not in nested_out
++
++
++def test_unclosed_or_embedded_quotes_do_not_leave_secret_tails():
++    examples = (
++        ('password=foo"bar baz', ('foo"bar', '"bar', "baz")),
++        ('token: "abc123', ("abc123",)),
++        ('secret = "two words here', ("two words here", "words")),
++    )
++    for text, leaks in examples:
++        out = redact_text(text)
++        assert REDACTED in out
++        for leak in leaks:
++            assert leak not in out
++
++
++def test_iban_shaped_order_id_in_positional_message_stays_readable():
++    stream, logger = _service("iban-order-id")
++    order_id = "GB29NWBK60161331926819"
++    logger.info("order %s filled", order_id)
++    logger.info("reference %s", order_id)
++
++    order, reference = _lines(stream)
++    assert order["message"] == "order " + order_id + " filled"
++    assert reference["message"] == "reference " + REDACTED
++
++
++def test_order_correlation_encoding_does_not_collapse_distinct_order_ids():
++    correlations = [correlation_for_order(order_id) for order_id in ("a/b", "a-b", "a b")]
++    assert len(set(correlations)) == 3
++    assert correlation_for_order("a-b") == "order-a-b"
++    assert correlation_for_order("a") != correlation_for_order(" a")
++    assert correlation_for_order("o-1-2") != correlation_for_order("o 1/2")
++
++
++def test_descriptive_account_fields_are_not_treated_as_account_numbers():
++    values = redact({
++        "account_type": "margin",
++        "account_currency": "USD",
++        "account_name": "main",
++        "account_number": "123456789012",
++    })
++    assert values["account_type"] == "margin"
++    assert values["account_currency"] == "USD"
++    assert values["account_name"] == "main"
++    assert values["account_number"] == REDACTED

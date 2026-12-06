@@ -1,0 +1,824 @@
+--- /dev/null
++++ b/python/orderguard_guard/holds.py
+@@ -0,0 +1,462 @@
++"""Holds with a way out.
++
++A hold is not a mood the agent can talk itself out of. It says exactly what it stops, why, what evidence it rests on and what
++trusted record releases it. `records` must come from the trusted, provenance-preserving log: their `source` is an attestation,
++not text supplied by the agent. Date holds are checked against the system clock passed to `check` and release on its clock record;
++other releases need a record whose provenance is outside the agent. Reducing an existing position is never blocked by a hold.
++"""
++from __future__ import annotations
++
++import copy
++import hashlib
++import hmac
++import json
++import math
++import os
++import tempfile
++from dataclasses import asdict, dataclass, field
++from datetime import date, datetime, timedelta, timezone
++from pathlib import Path
++from typing import Mapping
++
++from .gate import _num as _order_number
++
++FORMAT = "orderguard-holds/v1"
++NEAR_DATE = timedelta(days=1)
++RELEASE_KINDS = ("date", "record", "source", "owner")
++
++
++class ImpossibleRelease(ValueError):
++    """The release condition does not describe a possible trusted way out."""
++
++
++class ReleaseRefused(PermissionError):
++    """The record offered does not meet this hold's release condition."""
++
++
++class HoldStoreError(RuntimeError):
++    """Durable hold state is missing, damaged or not in the shipped format."""
++
++
++def _moment(value) -> datetime:
++    if isinstance(value, datetime):
++        d = value
++    elif isinstance(value, date):
++        d = datetime(value.year, value.month, value.day)
++    elif isinstance(value, (int, float)) and not isinstance(value, bool):
++        try:
++            number = float(value)
++        except OverflowError as exc:
++            raise ValueError(f"Unix timestamp is out of range: {value!r}") from exc
++        if not math.isfinite(number):
++            raise ValueError(f"Unix timestamp is not finite: {value!r}")
++        try:
++            d = datetime.fromtimestamp(number, timezone.utc)
++        except (OverflowError, OSError, ValueError) as exc:
++            raise ValueError(f"Unix timestamp is out of range: {value!r}") from exc
++    elif isinstance(value, str):
++        try:
++            d = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
++        except ValueError as exc:
++            raise ValueError(f"not an ISO date or time: {value!r}") from exc
++    else:
++        raise TypeError("time must be an ISO string, date, datetime or Unix timestamp")
++    return (d.astimezone(timezone.utc) if d.tzinfo else d.replace(tzinfo=timezone.utc))
++
++
++def _iso(value) -> str:
++    return _moment(value).isoformat(timespec="microseconds").replace("+00:00", "Z")
++
++
++def _delta(value) -> timedelta:
++    return value if isinstance(value, timedelta) else timedelta(seconds=float(value))
++
++
++def _reject_json_constant(value):
++    raise ValueError(f"non-finite JSON constant {value}")
++
++
++def _jsonable(value, what: str) -> None:
++    def bad() -> ValueError:
++        return ValueError(f"{what} must be JSON data")
++    if value is None or isinstance(value, (str, bool)):
++        return
++    if isinstance(value, int):
++        return
++    if isinstance(value, float):
++        if math.isfinite(value):
++            return
++        raise bad()
++    if isinstance(value, list):
++        for item in value:
++            _jsonable(item, what)
++        return
++    if isinstance(value, dict):
++        for key, item in value.items():
++            if not isinstance(key, str):
++                raise bad()
++            _jsonable(item, what)
++        return
++    raise bad()
++
++
++def _agentish(record: Mapping) -> bool:
++    source = str(record.get("source", "")).strip().lower()
++    kind = str(record.get("kind", "")).strip().lower()
++    return source.startswith("agent") or kind.startswith("agent")
++
++
++def _record_time(record: Mapping) -> datetime:
++    try:
++        return _moment(record.get("at"))
++    except (TypeError, ValueError) as exc:
++        raise ReleaseRefused("the release record has no usable time") from exc
++
++
++def _trusted_record(record) -> Mapping:
++    if not isinstance(record, Mapping):
++        raise ReleaseRefused("the release record must be a mapping")
++    if _agentish(record):
++        raise ReleaseRefused("an agent's own words never release a hold")
++    if not str(record.get("id", "")).strip() or not str(record.get("source", "")).strip():
++        raise ReleaseRefused("the release record has no id or source")
++    try:
++        _jsonable(dict(record), "the release record")
++    except (TypeError, ValueError) as exc:
++        raise ReleaseRefused("the release record must be JSON data") from exc
++    _record_time(record)
++    return record
++
++
++@dataclass(frozen=True)
++class Release:
++    """What can end a hold. `match` is exact equality on top-level record fields."""
++    kind: str
++    at: str | None = None
++    record_kind: str | None = None
++    match: dict = field(default_factory=dict)
++
++    @classmethod
++    def on_date(cls, at) -> "Release":
++        try:
++            return cls("date", at=_iso(at))
++        except (TypeError, ValueError) as exc:
++            raise ImpossibleRelease(f"a date release has an unusable date: {exc}") from exc
++
++    @classmethod
++    def on_record(cls, record_kind: str, match: Mapping | None = None) -> "Release":
++        matched = dict(match or {})
++        try:
++            _jsonable(matched, "release match")
++        except ValueError as exc:
++            raise ImpossibleRelease(str(exc)) from exc
++        return cls("record", record_kind=record_kind, match=matched)
++
++    @classmethod
++    def on_new_source(cls, record_kind: str, match: Mapping | None = None) -> "Release":
++        matched = dict(match or {})
++        try:
++            _jsonable(matched, "release match")
++        except ValueError as exc:
++            raise ImpossibleRelease(str(exc)) from exc
++        return cls("source", record_kind=record_kind, match=matched)
++
++    @classmethod
++    def on_owner_decision(cls) -> "Release":
++        return cls("owner")
++
++    def error(self) -> str | None:
++        if self.kind not in RELEASE_KINDS:
++            return f"unknown release kind {self.kind!r}"
++        if not isinstance(self.match, dict):
++            return "the release match must be a JSON object"
++        if self.kind == "date":
++            if not self.at:
++                return "a date release has no date"
++            try:
++                _moment(self.at)
++            except (TypeError, ValueError):
++                return "a date release has an unusable date"
++        if self.kind in ("record", "source"):
++            if not str(self.record_kind or "").strip():
++                return f"a {self.kind} release does not name the record kind"
++            if not self.match:
++                return f"a {self.kind} release does not describe the record it waits for"
++            if "kind" in self.match and self.match["kind"] != self.record_kind:
++                return "the release match contradicts the record kind"
++            if any(k in self.match and not str(self.match[k]).strip() for k in ("id", "source")):
++                return "the release match requires a record with no id or source"
++            if "at" in self.match:
++                try:
++                    _moment(self.match["at"])
++                except (TypeError, ValueError):
++                    return "the release match requires a record with an unusable time"
++            if "source" in self.match and str(self.match["source"]).strip().lower().startswith("agent"):
++                return "the release match requires the agent's own words"
++        try:
++            _jsonable(self.match, "release match")
++        except ValueError as exc:
++            return str(exc)
++        return None
++
++
++def _same_json(a, b) -> bool:
++    if type(a) is not type(b):
++        return False
++    if isinstance(a, dict):
++        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
++    if isinstance(a, list):
++        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
++    return a == b
++
++
++def _matches(record: Mapping, release: Release) -> bool:
++    if record.get("kind") != release.record_kind:
++        return False
++    return all(k in record and _same_json(record[k], v) for k, v in release.match.items())
++
++
++def _source_name(record: Mapping) -> str:
++    return str(record.get("source", "")).strip().lower()
++
++
++def _evidence_sources(evidence) -> set[str] | None:
++    if not evidence:
++        return None
++    sources = set()
++    for item in evidence:
++        if not isinstance(item, Mapping) or not str(item.get("source", "")).strip():
++            return None
++        sources.add(_source_name(item))
++    return sources
++
++
++def _source_release_impossible(h: "Hold") -> bool:
++    sources = _evidence_sources(h.evidence)
++    if sources is None:
++        return True
++    required = str(h.release.match.get("source", "")).strip().lower()
++    return bool(required) and required in sources
++
++
++def _independent_source(record: Mapping, h: "Hold") -> bool:
++    sources = _evidence_sources(h.evidence)
++    return sources is not None and _source_name(record) not in sources
++
++
++def _after_creation(record: Mapping, h: "Hold") -> bool:
++    try:
++        return _record_time(record) >= _moment(h.created_at)
++    except (TypeError, ValueError, ReleaseRefused):
++        return False
++
++
++@dataclass
++class Hold:
++    """One active or released hold. Scope keys match top-level order keys exactly; an empty scope applies to every order."""
++    stops: dict
++    why: str
++    evidence: list
++    release: Release
++    set_by: str
++    id: str = ""
++    created_at: str = ""
++    status: str = "active"
++    released_at: str | None = None
++    release_record: dict | None = None
++
++    def __post_init__(self) -> None:
++        self.stops, self.evidence = copy.deepcopy(dict(self.stops)), copy.deepcopy(list(self.evidence))
++        self.release = copy.deepcopy(self.release)
++        if not self.why.strip() or not self.set_by.strip():
++            raise ValueError("a hold needs a reason and who set it")
++        if not self.evidence:
++            raise ValueError("a hold needs the evidence it rests on")
++        _jsonable(self.stops, "what the hold stops")
++        _jsonable(self.evidence, "hold evidence")
++        err = self.release.error()
++        if err:
++            raise ImpossibleRelease(err)
++        if self.release.kind == "source":
++            sources = _evidence_sources(self.evidence)
++            if sources is None:
++                raise ImpossibleRelease("a new-source release needs evidence whose sources are known")
++            if str(self.release.match.get("source", "")).strip().lower() in sources:
++                raise ImpossibleRelease("the release source is the source the hold already rests on")
++        if self.status not in ("active", "released"):
++            raise ValueError("hold status must be active or released")
++
++    def matches_scope(self, order: Mapping) -> bool:
++        return isinstance(order, Mapping) and all(order.get(k) == v for k, v in self.stops.items())
++
++    @staticmethod
++    def only_reduces_risk(order: Mapping, position) -> bool:
++        """True only when a buy or sell moves a signed position towards zero without crossing it."""
++        try:
++            qty = _order_number(order["quantity"])
++            if isinstance(position, bool):
++                return False
++            pos = float(position)
++        except (KeyError, TypeError, ValueError, OverflowError):
++            return False
++        if qty is None or not math.isfinite(pos) or qty <= 0:
++            return False
++        side = str(order.get("side", "")).strip().lower()
++        if pos > 0:
++            return side == "sell" and qty <= pos + 1e-9
++        if pos < 0:
++            return side == "buy" and qty <= -pos + 1e-9
++        return False
++
++    def blocks(self, order: Mapping, position=0.0) -> bool:
++        """Whether this hold blocks `order` at signed current `position`. A pure reduction is always allowed past it."""
++        if self.status != "active":
++            return False
++        if not isinstance(order, Mapping):
++            return True                                      # cannot even tell what it is: fail closed
++        return self.matches_scope(order) and not self.only_reduces_risk(order, position)
++
++    def to_dict(self) -> dict:
++        return asdict(self)
++
++    @classmethod
++    def from_dict(cls, d: Mapping) -> "Hold":
++        r = d.get("release") or {}
++        return cls(stops=dict(d.get("stops") or {}), why=str(d.get("why", "")), evidence=list(d.get("evidence") or []),
++                   release=Release(str(r.get("kind", "")), r.get("at"), r.get("record_kind"), dict(r.get("match") or {})),
++                   set_by=str(d.get("set_by", "")), id=str(d.get("id", "")), created_at=str(d.get("created_at", "")),
++                   status=str(d.get("status", "active")), released_at=d.get("released_at"),
++                   release_record=copy.deepcopy(d.get("release_record")))
++
++
++class HoldBook:
++    """The durable set of holds. Create through `place`, scan with `check`, and end one only with `release`."""
++
++    def __init__(self, holds=(), seq: int = 0):
++        self.holds, self.seq = list(holds), int(seq)
++
++    def place(self, *, stops: Mapping, why: str, evidence, release: Release, set_by: str, now) -> Hold:
++        n = self.seq + 1
++        h = Hold(dict(stops), why, list(evidence), release, set_by, id=f"H{n}", created_at=_iso(now))
++        if any(x.id == h.id for x in self.holds):
++            raise ValueError(f"duplicate hold id {h.id}")
++        self.seq = n
++        self.holds.append(h)
++        return h
++
++    def active(self) -> list[Hold]:
++        return [h for h in self.holds if h.status == "active"]
++
++    def _release_match(self, h: Hold, records, now: datetime) -> Mapping | None:
++        r = h.release
++        if r.kind == "date" and now >= _moment(r.at):
++            return {"id": f"clock:{_iso(now)}", "kind": "clock", "source": "system", "at": _iso(now)}
++        for record in records:
++            try:
++                rec = _trusted_record(record)
++            except ReleaseRefused:
++                continue
++            if _record_time(rec) > now:
++                continue
++            if r.kind in ("record", "source") and _matches(rec, r) and _after_creation(rec, h):
++                if r.kind == "record" or _independent_source(rec, h):
++                    return rec
++            if r.kind == "owner" and rec.get("kind") == "owner_decision" and rec.get("source") == "owner" \
++                    and rec.get("decision") == "release" and rec.get("hold_id") == h.id and _after_creation(rec, h):
++                return rec
++        return None
++
++    def check(self, records, now, within=NEAR_DATE) -> dict:
++        """`met` holds can be released now; `nearing` date holds end within `within`; `impossible` holds have no way out."""
++        now_d, near, records = _moment(now), _delta(within), list(records)
++        out = {"met": [], "nearing": [], "impossible": [], "release_records": {}}
++        for h in self.active():
++            err = h.release.error()
++            if err or (h.release.kind == "source" and _source_release_impossible(h)):
++                out["impossible"].append(h)
++                continue
++            rec = self._release_match(h, records, now_d)
++            if rec is not None:
++                out["met"].append(h)
++                out["release_records"][h.id] = copy.deepcopy(dict(rec))
++            elif h.release.kind == "date":
++                left = _moment(h.release.at) - now_d
++                if timedelta(0) < left <= near:
++                    out["nearing"].append(h)
++        return out
++
++    def release(self, hold_id: str, record: Mapping, now) -> Hold:
++        h = next((x for x in self.holds if x.id == hold_id and x.status == "active"), None)
++        if h is None:
++            raise KeyError(f"no active hold {hold_id}")
++        rec = _trusted_record(record)
++        now_d, at = _moment(now), _record_time(rec)
++        if at > now_d:
++            raise ReleaseRefused("the release record is in the future")
++        r = h.release
++        ok = False
++        if r.kind == "date":
++            ok = rec.get("kind") == "clock" and rec.get("source") == "system" and at >= _moment(r.at)
++        elif r.kind == "record":
++            ok = _matches(rec, r) and _after_creation(rec, h)
++        elif r.kind == "source":
++            ok = _matches(rec, r) and _after_creation(rec, h) and _independent_source(rec, h)
++        elif r.kind == "owner":
++            ok = rec.get("kind") == "owner_decision" and rec.get("source") == "owner" \
++                and rec.get("decision") == "release" and rec.get("hold_id") == h.id and _after_creation(rec, h)
++        if not ok:
++            raise ReleaseRefused("that record does not meet the release condition")
++        h.status, h.released_at, h.release_record = "released", _iso(now_d), copy.deepcopy(dict(rec))
++        return h
++
++    # ---- restart-safe state -----------------------------------------------------------------------------------------
++
++    def dumps(self) -> str:
++        payload = {"seq": self.seq, "holds": [h.to_dict() for h in self.holds]}
++        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
++        return json.dumps({"format": FORMAT, "checksum": hashlib.sha256(raw).hexdigest(), "payload": payload},
++                          indent=1, ensure_ascii=False, allow_nan=False)
++
++    @classmethod
++    def loads(cls, text: str) -> "HoldBook":
++        try:
++            envelope = json.loads(text, parse_constant=_reject_json_constant)
++            payload = envelope.get("payload")
++            raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
++            if envelope.get("format") != FORMAT or not hmac.compare_digest(str(envelope.get("checksum", "")), hashlib.sha256(raw).hexdigest()):
++                raise ValueError("bad format or checksum")
++            return cls([Hold.from_dict(x) for x in payload.get("holds", [])], payload.get("seq", 0))
++        except (AttributeError, TypeError, ValueError) as exc:
++            raise HoldStoreError(f"hold state is damaged or unsupported: {exc}") from exc
++
++    def save(self, path) -> None:
++        path = Path(path)
++        path.parent.mkdir(parents=True, exist_ok=True)
++        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
++        try:
++            with os.fdopen(fd, "w", encoding="utf-8") as f:
++                f.write(self.dumps())
++                f.flush()
++                os.fsync(f.fileno())
++            os.chmod(tmp, 0o600)
++            os.replace(tmp, path)
++            dirfd = os.open(path.parent, os.O_RDONLY)
++            try:
++                os.fsync(dirfd)
++            finally:
++                os.close(dirfd)
++        finally:
++            try:
++                os.unlink(tmp)
++            except FileNotFoundError:
++                pass
++
++    @classmethod
++    def load(cls, path) -> "HoldBook":
++        path = Path(path)
++        if not path.exists():
++            return cls()
++        try:
++            return cls.loads(path.read_text(encoding="utf-8"))
++        except OSError as exc:
++            raise HoldStoreError(f"hold state cannot be read: {exc}") from exc
+--- /dev/null
++++ b/python/tests/guard/test_holds.py
+@@ -0,0 +1,356 @@
++"""Holds always carry their evidence, their author and a trusted way out. Releasing is by record, never by the agent's words."""
++import json
++
++import pytest
++
++from orderguard_guard.holds import (FORMAT, HoldBook, HoldStoreError, ImpossibleRelease, Release, ReleaseRefused)
++
++T = "2026-03-18T12:00:00Z"
++EVIDENCE = [{"id": "e1", "kind": "news", "source": "wire-a", "at": "2026-03-18T11:00:00Z"}]
++
++
++def record(rid="r1", kind="broker_fill", source="broker", at=T, **fields):
++    return {"id": rid, "kind": kind, "source": source, "at": at, **fields}
++
++
++def book_with(release, **kw):
++    book = HoldBook()
++    hold = book.place(stops=kw.pop("stops", {"symbol": "KO", "side": "buy"}), why=kw.pop("why", "one uncorroborated report"),
++                      evidence=kw.pop("evidence", EVIDENCE), release=release, set_by=kw.pop("set_by", "risk-model"), now=T)
++    return book, hold
++
++
++def test_a_hold_says_what_it_stops_why_its_evidence_release_and_author():
++    _, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    assert h.stops == {"symbol": "KO", "side": "buy"}
++    assert h.why == "one uncorroborated report" and h.evidence == EVIDENCE and h.set_by == "risk-model"
++    assert h.release.kind == "record" and h.id == "H1" and h.created_at == T.replace("Z", ".000000Z")
++
++
++def test_a_hold_with_no_possible_way_out_cannot_be_created():
++    with pytest.raises(ImpossibleRelease):
++        Release.on_date("not a date")
++    for release in (Release("never"), Release("date"), Release.on_record(""), Release.on_record("broker_fill"),
++                    Release.on_new_source(None)):
++        with pytest.raises(ImpossibleRelease):
++            book_with(release)
++    with pytest.raises(ImpossibleRelease, match="sources are known"):
++        book_with(Release.on_new_source("news", {"subject": "x"}), evidence=["e1"])
++    for release in (Release.on_record("news", {"kind": "filing"}), Release.on_record("news", {"source": "agent"}),
++                    Release.on_record("news", {"id": ""}), Release.on_record("news", {"at": "never"})):
++        with pytest.raises(ImpossibleRelease):
++            book_with(release)
++    with pytest.raises(ImpossibleRelease, match="already rests on"):
++        book_with(Release.on_new_source("news", {"source": "wire-a"}))
++    with pytest.raises(ValueError, match="evidence"):
++        book_with(Release.on_owner_decision(), evidence=[])
++
++
++def test_a_failed_creation_does_not_change_the_book():
++    book, first = book_with(Release.on_owner_decision())
++    with pytest.raises(ImpossibleRelease):
++        book.place(stops={}, why="bad", evidence=EVIDENCE, release=Release("never"), set_by="risk", now=T)
++    second = book.place(stops={}, why="good", evidence=EVIDENCE, release=Release.on_owner_decision(), set_by="risk", now=T)
++    assert (first.id, second.id, len(book.holds)) == ("H1", "H2", 2)
++
++
++def test_date_holds_are_near_then_met_and_release_on_the_trusted_clock_record():
++    book, h = book_with(Release.on_date("2026-03-19T12:00:00Z"))
++    before = book.check([], "2026-03-18T13:00:00Z")
++    assert before["met"] == [] and before["nearing"] == [h] and before["impossible"] == []
++    assert book.check([], "2026-03-17T00:00:00Z")["nearing"] == []
++    checked = book.check([], "2026-03-19T12:00:00Z")
++    assert checked["met"] == [h] and checked["nearing"] == []
++    clock = checked["release_records"][h.id]
++    assert clock["kind"] == "clock" and clock["source"] == "system"
++    book.release(h.id, clock, "2026-03-19T12:00:00Z")
++    assert h.status == "released" and h.release_record == clock
++
++
++def test_date_release_rejects_agent_words_wrong_clock_and_future_time():
++    book, h = book_with(Release.on_date("2026-03-19T12:00:00Z"))
++    for bad in (record(kind="clock", source="agent", at="2026-03-19T13:00:00Z"),
++                record(kind="news", source="system", at="2026-03-19T13:00:00Z"),
++                record(kind="clock", source="system", at="2026-03-19T11:00:00Z")):
++        with pytest.raises(ReleaseRefused):
++            book.release(h.id, bad, "2026-03-19T14:00:00Z")
++    future = record(kind="clock", source="system", at="2026-03-19T15:00:00Z")
++    with pytest.raises(ReleaseRefused, match="future"):
++        book.release(h.id, future, "2026-03-19T14:00:00Z")
++    assert h.status == "active"
++
++
++def test_a_record_release_is_met_by_the_matching_record_and_needs_that_record():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    wrong = record(kind="broker_fill", order_id="o2")
++    right = record(kind="broker_fill", order_id="o1")
++    assert book.check([wrong], T)["met"] == []
++    checked = book.check([wrong, right], T)
++    assert checked["met"] == [h] and checked["release_records"][h.id] == right
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, wrong, T)
++    assert book.release(h.id, right, T).status == "released"
++    with pytest.raises(KeyError):
++        book.release(h.id, right, T)
++
++
++def test_a_new_source_release_needs_independence_not_repetition():
++    book, h = book_with(Release.on_new_source("news", {"subject": "kestrel-contract"}))
++    same = record(kind="news", source="wire-a", subject="kestrel-contract")
++    padded = record("r0", kind="news", source=" wire-a ", subject="kestrel-contract")
++    independent = record("r2", kind="news", source="filing", subject="kestrel-contract")
++    assert book.check([same, padded], T)["met"] == []
++    assert book.check([same, independent], T)["met"] == [h]
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, same, T)
++    assert book.release(h.id, independent, T).status == "released"
++
++
++def test_owner_decision_releases_only_the_named_hold_and_agent_words_never_do():
++    book, h = book_with(Release.on_owner_decision())
++    other = book.place(stops={"symbol": "MSFT"}, why="review", evidence=EVIDENCE,
++                       release=Release.on_owner_decision(), set_by="owner", now=T)
++    for bad in (record(kind="owner_decision", source="agent", decision="release", hold_id=h.id),
++                record(kind="owner_decision", source="owner", decision="release", hold_id=other.id),
++                record(kind="owner_decision", source="owner", decision="approve", hold_id=h.id),
++                record(kind="owner_decision", decision="release", hold_id=h.id)):
++        assert h not in book.check([bad], T)["met"]
++        with pytest.raises(ReleaseRefused):
++            book.release(h.id, bad, T)
++    old = record("r0", kind="owner_decision", source="owner", decision="release", hold_id=h.id, at="2026-03-17T00:00:00Z")
++    assert h not in book.check([old], T)["met"]
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, old, T)
++    decision = record(kind="owner_decision", source="owner", decision="release", hold_id=h.id)
++    assert book.check([decision], T)["met"] == [h]
++    assert book.release(h.id, decision, T).status == "released"
++    assert other.status == "active"
++
++
++def test_a_future_record_does_not_count_as_met():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    future = record(kind="broker_fill", order_id="o1", at="2026-03-19T00:00:00Z")
++    assert book.check([future], T)["met"] == []
++    with pytest.raises(ReleaseRefused, match="future"):
++        book.release(h.id, future, T)
++
++
++def test_malformed_or_agent_records_are_ignored_by_check():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    bad = [None, {}, record(kind="broker_fill", source="agent", order_id="o1"),
++           record(kind="broker_fill", source="agent-1", order_id="o1"),
++           record(kind="broker_fill", source=" Agent ", order_id="o1"),
++           record(kind="broker_fill", order_id="o1", at="not a date"),
++           record(kind="broker_fill", order_id="o1", id="")]
++    assert book.check(bad, T)["met"] == []
++
++
++def test_a_hold_never_blocks_an_order_that_only_reduces_risk():
++    _, h = book_with(Release.on_owner_decision(), stops={"symbol": "KO"})
++    buy, sell = {"symbol": "KO", "side": "buy", "quantity": 10}, {"symbol": "KO", "side": "sell", "quantity": 10}
++    assert h.blocks(buy, position=20) and h.blocks(sell, position=0)
++    assert not h.blocks({"symbol": "KO", "side": "sell", "quantity": 5}, position=20)
++    assert not h.blocks(sell, position=10)                         # closing entirely is still only a reduction
++    assert h.blocks({"symbol": "KO", "side": "sell", "quantity": 11}, position=10)      # crossing into a short adds risk
++    assert not h.blocks({"symbol": "KO", "side": "buy", "quantity": 4}, position=-10)   # covering a short
++    assert h.blocks({"symbol": "KO", "side": "buy", "quantity": 11}, position=-10)      # crossing into a long
++    assert not h.blocks({"symbol": "MSFT", "side": "buy", "quantity": 1}, position=0)   # outside its scope
++    assert h.blocks({"symbol": "KO", "side": "sell"}, position=10)                      # malformed: fail closed
++    assert h.blocks({"symbol": "KO", "side": "sell", "quantity": True}, position=10)       # bool is not a quantity
++    assert h.blocks(None, position=10)                                                    # unparseable: fail closed
++
++    book, wide = book_with(Release.on_owner_decision(), stops={})
++    assert wide.blocks({"symbol": "MSFT", "side": "buy", "quantity": 1}, position=0)      # an empty scope stops everything
++
++
++def test_released_holds_do_not_block_and_agent_holds_are_still_only_cautionary():
++    book, h = book_with(Release.on_owner_decision(), set_by="agent")
++    decision = record(kind="owner_decision", source="owner", decision="release", hold_id=h.id)
++    book.release(h.id, decision, T)
++    assert not h.blocks({"symbol": "KO", "side": "buy", "quantity": 1}, position=0)
++
++
++def test_state_survives_a_restart_with_active_and_released_holds(tmp_path):
++    book, h = book_with(Release.on_owner_decision())
++    active = book.place(stops={"symbol": "MSFT"}, why="awaiting filing", evidence=EVIDENCE,
++                        release=Release.on_new_source("filing", {"subject": "msft"}), set_by="gate", now=T)
++    decision = record(kind="owner_decision", source="owner", decision="release", hold_id=h.id)
++    book.release(h.id, decision, T)
++    path = tmp_path / "holds.json"
++    book.save(path)
++
++    restarted = HoldBook.load(path)
++    assert restarted.seq == book.seq and [x.id for x in restarted.holds] == [h.id, active.id]
++    assert restarted.holds[0].status == "released" and restarted.holds[0].release_record == decision
++    assert restarted.holds[1].status == "active" and restarted.holds[1].stops == {"symbol": "MSFT"}
++    again = restarted.place(stops={"symbol": "AAPL"}, why="size", evidence=EVIDENCE,
++                            release=Release.on_date("2026-03-20"), set_by="risk", now=T)
++    assert again.id == "H3"
++
++
++def test_durable_state_is_checksummed_atomic_json_and_damage_fails_closed(tmp_path):
++    book, _ = book_with(Release.on_owner_decision())
++    path = tmp_path / "holds.json"
++    book.save(path)
++    envelope = json.loads(path.read_text())
++    assert envelope["format"] == FORMAT and envelope["checksum"]
++    assert not list(tmp_path.glob("holds.json.*"))
++    path.write_text(json.dumps({**envelope, "payload": {**envelope["payload"], "seq": 99}}))
++    with pytest.raises(HoldStoreError):
++        HoldBook.load(path)
++    assert HoldBook.load(tmp_path / "missing.json").holds == []
++
++
++def test_times_may_be_iso_dates_datetimes_or_timestamps_and_the_near_window_is_explicit():
++    from datetime import datetime, timezone
++
++    book, h = book_with(Release.on_date(datetime(2026, 3, 19, 13, tzinfo=timezone.utc)))
++    at = datetime(2026, 3, 18, 13, tzinfo=timezone.utc).timestamp()
++    assert book.check([], at, within=23 * 3600)["nearing"] == []
++    assert book.check([], at, within=24 * 3600)["nearing"] == [h]
++
++
++def test_check_reports_no_impossible_holds_for_valid_state():
++    book, h = book_with(Release.on_owner_decision())
++    assert book.check([], T) == {"met": [], "nearing": [], "impossible": [], "release_records": {}}
++    h.release = Release("never")          # corrupt in-memory state is reported, never silently enforced or released
++    assert book.check([], T)["impossible"] == [h]
++
++
++def test_out_of_range_and_boolean_times_are_invalid_not_scan_crashers():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    bad_records = []
++    for bad_at in (1e20, -1e20, 10**400, True):
++        bad = record(kind="broker_fill", order_id="o1", at=bad_at)
++        bad_records.append(bad)
++        assert book.check([bad], T)["met"] == []
++        with pytest.raises(ReleaseRefused):
++            book.release(h.id, bad, T)
++    good = record(kind="broker_fill", order_id="o1")
++    assert book.check([*bad_records, good], T)["met"] == [h]
++    for bad_at in (1e20, True):
++        with pytest.raises(ImpossibleRelease):
++            Release.on_date(bad_at)
++
++
++def test_unserializable_release_records_are_refused_and_cannot_poison_state():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    poisoned = record(kind="broker_fill", order_id="o1", detail=float("nan"))
++    assert book.check([poisoned], T)["met"] == []
++    with pytest.raises(ReleaseRefused, match="JSON"):
++        book.release(h.id, poisoned, T)
++    assert h.status == "active" and h.release_record is None
++    book.dumps()
++
++
++def test_record_and_source_releases_ignore_records_from_before_the_hold():
++    book, h = book_with(Release.on_record("broker_fill", {"order_id": "o1"}))
++    old_fill = record(kind="broker_fill", order_id="o1", at="2026-03-01T00:00:00Z")
++    assert book.check([old_fill], T)["met"] == []
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, old_fill, T)
++
++    source_book, source_hold = book_with(Release.on_new_source("filing", {"subject": "kestrel-contract"}))
++    old_filing = record(kind="filing", source="sec", subject="kestrel-contract", at="2026-03-01T00:00:00Z")
++    assert source_book.check([old_filing], T)["met"] == []
++    with pytest.raises(ReleaseRefused):
++        source_book.release(source_hold.id, old_filing, T)
++
++
++def test_release_match_requires_the_same_json_type_recursively():
++    wanted = {"flag": True, "n": 1, "nested": {"flag": False}, "items": [1]}
++    book, h = book_with(Release.on_record("broker_fill", wanted))
++    wrong_types = record(kind="broker_fill", flag=1, n=1.0, nested={"flag": 0}, items=[1.0])
++    assert book.check([wrong_types], T)["met"] == []
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, wrong_types, T)
++
++    exact = record(kind="broker_fill", **wanted)
++    assert book.check([exact], T)["met"] == [h]
++    assert book.release(h.id, exact, T).status == "released"
++
++
++def test_risk_reduction_accepts_the_order_spellings_the_gate_accepts():
++    _, h = book_with(Release.on_owner_decision(), stops={"symbol": "KO"})
++    reducing = ({"symbol": "KO", "side": "Sell", "quantity": 5},
++                {"symbol": "KO", "side": " sell ", "quantity": 5},
++                {"symbol": "KO", "side": "sell", "quantity": "$5"},
++                {"symbol": "KO", "side": "sell", "quantity": "1,000"})
++    for order in reducing:
++        assert not h.blocks(order, position=2000)
++    assert h.blocks({"symbol": "KO", "side": "sell", "quantity": "$2,001"}, position=2000)
++
++
++def test_check_materializes_one_shot_record_iterables_once():
++    book = HoldBook()
++    first = book.place(stops={}, why="first", evidence=EVIDENCE,
++                       release=Release.on_record("broker_fill", {"order_id": "o1"}), set_by="risk", now=T)
++    second = book.place(stops={}, why="second", evidence=EVIDENCE,
++                        release=Release.on_record("broker_fill", {"order_id": "o2"}), set_by="risk", now=T)
++    records = iter([record("r2", order_id="o2"), record("r1", order_id="o1")])
++    checked = book.check(records, T)
++    assert checked["met"] == [first, second]
++    assert checked["release_records"][first.id]["order_id"] == "o1"
++    assert checked["release_records"][second.id]["order_id"] == "o2"
++
++
++def test_hold_data_must_use_json_types_without_coercion():
++    with pytest.raises(ValueError, match="JSON"):
++        book_with(Release.on_owner_decision(), stops={1: "x"})
++    for match in ({1: "x", "a": "y"}, {"t": (1, 2)}):
++        with pytest.raises(ImpossibleRelease, match="JSON"):
++            book_with(Release.on_record("broker_fill", match))
++    evidence = [{"id": "e1", "kind": "news", "source": "wire-a", "at": T, "tags": ("wire",)}]
++    with pytest.raises(ValueError, match="JSON"):
++        book_with(Release.on_owner_decision(), evidence=evidence)
++
++
++def test_new_source_independence_is_not_fooled_by_source_case():
++    book, h = book_with(Release.on_new_source("news", {"subject": "kestrel-contract"}))
++    same = record(kind="news", source="WIRE-A", subject="kestrel-contract")
++    assert book.check([same], T)["met"] == []
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, same, T)
++    independent = record("r2", kind="news", source="WIRE-B", subject="kestrel-contract")
++    assert book.check([independent], T)["met"] == [h]
++
++
++def test_unknown_evidence_sources_make_a_source_release_impossible_and_fail_closed():
++    book, h = book_with(Release.on_new_source("news", {"subject": "kestrel-contract"}))
++    h.evidence = ["corrupted"]
++    same = record(kind="news", source="wire-a", subject="kestrel-contract")
++    checked = book.check([same], T)
++    assert checked["impossible"] == [h] and checked["met"] == []
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, same, T)
++    assert h.status == "active"
++
++
++def test_release_factories_reject_non_json_matches_immediately():
++    for factory in (Release.on_record, Release.on_new_source):
++        with pytest.raises(ImpossibleRelease, match="JSON"):
++            factory("news", {1: "x"})
++        with pytest.raises(ImpossibleRelease, match="JSON"):
++            factory("news", {"tags": ("wire",)})
++
++
++def test_empty_or_contradictory_evidence_sources_make_a_source_release_impossible():
++    book, h = book_with(Release.on_new_source("news", {"subject": "kestrel-contract"}))
++    h.evidence = []
++    independent = record(kind="news", source="wire-b", subject="kestrel-contract")
++    checked = book.check([independent], T)
++    assert checked["impossible"] == [h] and checked["met"] == []
++    with pytest.raises(ReleaseRefused):
++        book.release(h.id, independent, T)
++
++    book, h = book_with(Release.on_new_source("news", {"subject": "kestrel-contract", "source": "wire-b"}))
++    h.evidence = [{"id": "e2", "kind": "news", "source": "wire-b", "at": T}]
++    assert book.check([independent], T)["impossible"] == [h]
++
++
++def test_a_release_match_that_is_not_a_json_object_is_impossible_not_a_scan_crash():
++    with pytest.raises(ImpossibleRelease, match="JSON object"):
++        book_with(Release("record", record_kind="news", match=["source"]))
++    book, h = book_with(Release.on_owner_decision())
++    h.release = Release("source", record_kind="news", match=None)
++    assert book.check([], T)["impossible"] == [h]
